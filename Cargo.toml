@@ -1,0 +1,23 @@
+[[bin]]
+name = "proxydb-client"
+path = "sample/client/client.rs"
+[[bin]]
+name = "proxydb-server"
+path = "src/main.rs"
+
+[package]
+name = "proxydb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+libsql = "0.9.30"
+dashmap = "6.1.0"
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.47.1", features = ["macros", "rt-multi-thread", "net"] }
+serde_json = "1.0.150"
+futures = "0.3.32"
+tarpc = { version = "0.37.0", features = ["tokio1", "tcp", "serde-transport", "serde-transport-bincode"] }
+tokio-serde = { version = "0.9.0", features = ["bincode"] }
+anyhow = "1.0"
