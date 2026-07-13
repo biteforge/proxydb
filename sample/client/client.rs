@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
 use tarpc::{client, context};
 use tokio_serde::formats::Bincode;
 
@@ -6,19 +6,25 @@ use tokio_serde::formats::Bincode;
 // 1. Define the RPC Trait (The Contract)
 // ---------------------------------------------------------
 // This MUST match the trait defined in your proxy server exactly.
-// In a production environment, you would typically place this trait 
-// in a shared library crate (e.g., `src/lib.rs`) that both the 
+// In a production environment, you would typically place this trait
+// in a shared library crate (e.g., `src/lib.rs`) that both the
 // server and client binaries import.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ResultSet {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
 #[tarpc::service]
 pub trait DatabaseProxy {
-    async fn execute_query(tenant_id: String, sql: String) -> Result<Vec<HashMap<String, String>>, String>;
+    async fn execute_query(tenant_id: String, sql: String) -> Result<ResultSet, String>;
 }
 
 async fn run_query(
     client: &DatabaseProxyClient,
     tenant_id: String,
     sql: &str,
-) -> anyhow::Result<Vec<HashMap<String, String>>> {
+) -> anyhow::Result<ResultSet> {
     client
         .execute_query(context::current(), tenant_id, sql.to_string())
         .await?
@@ -30,9 +36,9 @@ async fn run_query(
 // ---------------------------------------------------------
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server_addr: std::net::SocketAddr = "127.0.0.1:8000".parse()?;
+    let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000);
     
-    println!("⏳ Connecting to tarpc Turso Proxy at {}...", server_addr);
+    println!("⏳ Connecting to tarpc Turso Proxy at {}:{}...", server_addr.0, server_addr.1);
     
     // Connect to the proxy server using Bincode serialization over TCP
     let transport = tarpc::serde_transport::tcp::connect(server_addr, Bincode::default).await?;
