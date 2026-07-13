@@ -35,8 +35,16 @@ COPY --from=builder /app/target/release/proxydb-server /usr/local/bin/proxydb-se
 RUN mkdir -p /app/data \
 	&& chown -R app:app /app/data
 
+# Mount TLS certificate/key material here (e.g. -v "$PWD/certs:/app/certs:ro")
+# and point PROXYDB_TLS_CERT / PROXYDB_TLS_KEY / PROXYDB_TLS_CLIENT_CA at
+# files under this path. The server requires mTLS and will not start
+# without valid values for all three.
+RUN mkdir -p /app/certs \
+	&& chown -R app:app /app/certs
+
 USER app
 
 EXPOSE 8000
+EXPOSE 9090
 
 ENTRYPOINT ["/usr/local/bin/proxydb-server"]

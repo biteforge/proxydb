@@ -1,156 +1,300 @@
-use dashmap::DashMap;
+use anyhow::Context as _;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
 use futures::{future, prelude::*};
-use libsql::{Builder, Connection, Value};
-use serde::{Deserialize, Serialize};
+use proxydb::{DatabaseProxy, ProxyServer};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tarpc::{context, server, server::Channel};
+use std::time::Duration;
+use tarpc::server::{self, Channel};
+use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
+use tarpc::serde_transport;
+use tokio::net::TcpListener;
+use tokio_rustls::rustls::{
+    self,
+    pki_types::{CertificateDer, PrivateKeyDer},
+    server::WebPkiClientVerifier,
+};
+use tokio_rustls::TlsAcceptor;
 use tokio_serde::formats::Bincode;
 
 // ---------------------------------------------------------
-// 1. Optimized Data Structures
+// 1. Idle connection eviction
 // ---------------------------------------------------------
-// SPEED UPGRADE: We dropped `HashMap` entirely. 
-// Returning arrays (Vec) eliminates the massive CPU overhead 
-// required to hash column names repeatedly for every single row.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ResultSet {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
-}
-
-// ---------------------------------------------------------
-// 2. The RPC Contract
-// ---------------------------------------------------------
-#[tarpc::service]
-pub trait DatabaseProxy {
-    async fn execute_query(tenant_id: String, sql: String) -> Result<ResultSet, String>;
-}
-
-// ---------------------------------------------------------
-// 3. Server Implementation
-// ---------------------------------------------------------
-#[derive(Clone)]
-struct ProxyServer {
-    connection_cache: Arc<DashMap<String, Connection>>,
-}
-
-impl DatabaseProxy for ProxyServer {
-    async fn execute_query(
-        self,
-        _ctx: context::Context,
-        tenant_id: String,
-        sql: String,
-    ) -> Result<ResultSet, String> {
-        
-        let conn = if let Some(cached_conn) = self.connection_cache.get(&tenant_id) {
-            cached_conn.clone()
-        } else {
-            let db_path = format!("./data/{}.db", tenant_id);
-            let db = Builder::new_local(&db_path)
-                .build()
-                .await
-                .map_err(|e| format!("DB Build Error: {}", e))?;
-
-            let new_conn = db
-                .connect()
-                .map_err(|e| format!("DB Connect Error: {}", e))?;
-
-            // ✨ PURE SPEED OPTIMIZATIONS ✨
-            // 1. WAL: Readers don't block writers, writers don't block readers.
-            new_conn.execute("PRAGMA journal_mode = WAL;", ()).await.ok();
-            // 2. NORMAL: Faster disk syncing. Safe to use with WAL.
-            new_conn.execute("PRAGMA synchronous = NORMAL;", ()).await.ok();
-            // 3. MEMORY: Keep temp tables and indices in RAM, never write to disk.
-            new_conn.execute("PRAGMA temp_store = MEMORY;", ()).await.ok();
-            // 4. CACHE: Reserve ~20MB of RAM per active tenant database.
-            new_conn.execute("PRAGMA cache_size = -20000;", ()).await.ok();
-            // 5. BUSY TIMEOUT: Allow 5000ms queueing for massive bursts instead of crashing.
-            new_conn.execute("PRAGMA busy_timeout = 5000;", ()).await.ok();
-
-            self.connection_cache.insert(tenant_id.clone(), new_conn.clone());
-            new_conn
-        };
-
-        let mut rows = conn
-            .query(&sql, ())
-            .await
-            .map_err(|e| format!("SQL Error: {}", e))?;
-
-        let mut columns = Vec::new();
-        let mut result_rows = Vec::new();
-        let mut is_first = true;
-
-        while let Ok(Some(row)) = rows.next().await {
-            let col_count = row.column_count() as usize;
-            
-            // Extract column names ONLY on the first row
-            if is_first {
-                columns.reserve(col_count);
-                for i in 0..col_count as i32 {
-                    columns.push(row.column_name(i).unwrap_or("").to_string());
-                }
-                is_first = false;
+// Runs forever in the background, dropping tenant entries that haven't been
+// touched within the idle window. In-flight requests are unaffected: each
+// holds its own connection-cache entry independent of this sweep.
+fn spawn_idle_eviction_sweep(server: ProxyServer, idle_timeout: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            let evicted = server.evict_idle(idle_timeout);
+            if evicted > 0 {
+                metrics::counter!("proxydb_connections_evicted_total").increment(evicted as u64);
+                tracing::info!(
+                    evicted,
+                    remaining = server.cached_tenant_count(),
+                    "evicted idle tenant connections"
+                );
             }
-
-            // SPEED UPGRADE: Pre-allocate the exact capacity to prevent memory resizing!
-            let mut row_data = Vec::with_capacity(col_count);
-            for i in 0..col_count as i32 {
-                let val_str = match row.get_value(i).unwrap_or(Value::Null) {
-                    Value::Null => String::new(), // Empty string is faster than allocating "null"
-                    Value::Integer(i) => i.to_string(),
-                    Value::Real(f) => f.to_string(),
-                    Value::Text(t) => t,
-                    Value::Blob(b) => format!("<blob:{}b>", b.len()),
-                };
-                row_data.push(val_str);
-            }
-            result_rows.push(row_data);
         }
+    });
+}
 
-        Ok(ResultSet {
-            columns,
-            rows: result_rows,
-        })
+// ---------------------------------------------------------
+// 2. Graceful shutdown signal
+// ---------------------------------------------------------
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install CTRL+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received CTRL+C, shutting down"),
+        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
 }
 
 // ---------------------------------------------------------
-// 4. Application Entry
+// 3. Metrics + health HTTP server
+// ---------------------------------------------------------
+// A second, plain-HTTP listener alongside the mTLS tarpc port, for
+// operational tooling (load balancer health checks, Prometheus scraping)
+// that doesn't speak tarpc/mTLS. Deliberately does not label metrics by
+// tenant_id: that's an unbounded, high-cardinality set — use structured log
+// fields (already carrying tenant_id via tracing spans) for per-tenant
+// visibility instead.
+#[derive(Clone)]
+struct MetricsState {
+    ready: Arc<AtomicBool>,
+    prometheus_handle: metrics_exporter_prometheus::PrometheusHandle,
+    server: ProxyServer,
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn readyz(State(state): State<MetricsState>) -> impl IntoResponse {
+    if state.ready.load(Ordering::Relaxed) {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+    }
+}
+
+async fn metrics_handler(State(state): State<MetricsState>) -> String {
+    metrics::gauge!("proxydb_cached_connections").set(state.server.cached_tenant_count() as f64);
+    state.prometheus_handle.render()
+}
+
+fn spawn_metrics_server(addr: SocketAddr, state: MetricsState) {
+    let app = axum::Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_handler))
+        .with_state(state);
+
+    tokio::spawn(async move {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                tracing::info!(%addr, "metrics/health server listening");
+                if let Err(e) = axum::serve(listener, app).await {
+                    tracing::error!(error = %e, "metrics/health server exited");
+                }
+            }
+            Err(e) => tracing::error!(%addr, error = %e, "failed to bind metrics/health server"),
+        }
+    });
+}
+
+// ---------------------------------------------------------
+// 4. In-process mTLS
+// ---------------------------------------------------------
+// The server is directly network-reachable with no reverse proxy or mesh in
+// front of it, so encryption and authentication are both handled here: only
+// callers holding a certificate signed by the configured client CA can
+// complete a handshake at all.
+fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let data = std::fs::read(path).with_context(|| format!("reading TLS cert file {path}"))?;
+    let certs = rustls_pemfile::certs(&mut data.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("parsing TLS cert file {path}"))?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificates found in {path}");
+    }
+    Ok(certs)
+}
+
+fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
+    let data = std::fs::read(path).with_context(|| format!("reading TLS key file {path}"))?;
+    let mut reader = data.as_slice();
+    loop {
+        match rustls_pemfile::read_one(&mut reader)
+            .with_context(|| format!("parsing TLS key file {path}"))?
+        {
+            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
+            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
+            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
+            None => break,
+            _ => continue,
+        }
+    }
+    anyhow::bail!("no private key found in {path}")
+}
+
+// Reads PROXYDB_TLS_CERT / PROXYDB_TLS_KEY / PROXYDB_TLS_CLIENT_CA and builds
+// a client-cert-verifying TLS acceptor. Fails fast on startup rather than
+// falling back to plaintext if config is missing or invalid.
+fn build_tls_acceptor() -> anyhow::Result<TlsAcceptor> {
+    let cert_path = std::env::var("PROXYDB_TLS_CERT").context("PROXYDB_TLS_CERT must be set")?;
+    let key_path = std::env::var("PROXYDB_TLS_KEY").context("PROXYDB_TLS_KEY must be set")?;
+    let client_ca_path =
+        std::env::var("PROXYDB_TLS_CLIENT_CA").context("PROXYDB_TLS_CLIENT_CA must be set")?;
+
+    let cert_chain = load_certs(&cert_path)?;
+    let key = load_private_key(&key_path)?;
+
+    let mut client_auth_roots = rustls::RootCertStore::empty();
+    for root in load_certs(&client_ca_path)? {
+        client_auth_roots
+            .add(root)
+            .context("adding client CA certificate to trust store")?;
+    }
+
+    let client_verifier = WebPkiClientVerifier::builder(client_auth_roots.into())
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to build client cert verifier: {e}"))?;
+
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(cert_chain, key)
+        .context("invalid TLS certificate/key pair")?;
+
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+// ---------------------------------------------------------
+// 5. Application Entry
 // ---------------------------------------------------------
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
     std::fs::create_dir_all("./data")?;
 
     let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8000);
-    
-    let mut listener = tarpc::serde_transport::tcp::listen(&server_addr, Bincode::default)
-        .await
-        .unwrap();
-        
-    println!("🚀 [OPTIMIZED] tarpc Turso Proxy listening on {:?}", server_addr);
-    
-    let server_state = ProxyServer {
-        connection_cache: Arc::new(DashMap::new()),
-    };
+    let tcp_listener = TcpListener::bind(server_addr).await?;
+    let tls_acceptor = build_tls_acceptor()?;
 
-    listener.config_mut().max_frame_length(usize::MAX);
+    tracing::info!(?server_addr, "proxydb-server listening (mTLS required)");
 
-    listener
-        .filter_map(|r| future::ready(r.ok()))
-        .map(server::BaseChannel::with_defaults)
-        // Bound active channel handlers to avoid overload during bursts.
-        .for_each_concurrent(500, |channel| {
-            let server = server_state.clone();
-            async move {
-                channel
-                    .execute(server.serve())
-                    .for_each(|request| async move {
-                        request.await;
-                    })
-                    .await;
+    let server_state = ProxyServer::new("./data");
+
+    let idle_timeout_secs: u64 = std::env::var("PROXYDB_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1800);
+    spawn_idle_eviction_sweep(server_state.clone(), Duration::from_secs(idle_timeout_secs));
+
+    let prometheus_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .context("failed to install Prometheus recorder")?;
+    let ready = Arc::new(AtomicBool::new(false));
+    let metrics_addr: SocketAddr = std::env::var("PROXYDB_METRICS_ADDR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 9090)));
+    spawn_metrics_server(
+        metrics_addr,
+        MetricsState {
+            ready: ready.clone(),
+            prometheus_handle,
+            server: server_state.clone(),
+        },
+    );
+
+    let mut codec_builder = LengthDelimitedCodec::builder();
+    codec_builder.max_frame_length(usize::MAX);
+    ready.store(true, Ordering::Relaxed);
+
+    // tarpc's own `serde_transport::tcp::listen` only speaks plaintext TCP,
+    // so the accept loop is built by hand here: accept a raw TCP connection,
+    // upgrade it to TLS (rejecting anything that fails the handshake or
+    // lacks a trusted client cert), then hand the resulting stream to the
+    // same length-delimited/Bincode framing tarpc would normally set up.
+    futures::stream::unfold(tcp_listener, |listener| async move {
+        Some((listener.accept().await, listener))
+    })
+    .filter_map(|r| {
+        future::ready(match r {
+            Ok((stream, _peer_addr)) => Some(stream),
+            Err(e) => {
+                tracing::warn!(error = %e, "dropped errored inbound TCP connection");
+                None
             }
         })
-        .await;
+    })
+    .then(|stream| {
+        let acceptor = tls_acceptor.clone();
+        async move {
+            match acceptor.accept(stream).await {
+                Ok(tls_stream) => Some(tls_stream),
+                Err(e) => {
+                    tracing::warn!(error = %e, "dropped connection that failed TLS handshake");
+                    None
+                }
+            }
+        }
+    })
+    .filter_map(future::ready)
+    .map(|tls_stream| {
+        let framed = codec_builder.new_framed(tls_stream);
+        let transport = serde_transport::new(framed, Bincode::default());
+        server::BaseChannel::with_defaults(transport)
+    })
+    // Stop accepting new channels once a shutdown signal fires; channels
+    // already accepted keep draining below until they finish naturally.
+    .take_until({
+        let ready = ready.clone();
+        shutdown_signal().map(move |()| ready.store(false, Ordering::Relaxed))
+    })
+    // Bound active channel handlers to avoid overload during bursts.
+    .for_each_concurrent(500, |channel| {
+        let server = server_state.clone();
+        async move {
+            channel
+                .execute(server.serve())
+                .for_each(|request| async move {
+                    request.await;
+                })
+                .await;
+        }
+    })
+    .await;
 
+    tracing::info!("in-flight requests drained; running final WAL checkpoint");
+    server_state.checkpoint_all().await;
+
+    tracing::info!("shutdown complete");
     Ok(())
 }

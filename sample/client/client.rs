@@ -1,5 +1,14 @@
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
-use tarpc::{client, context};
+use std::sync::Arc;
+use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
+use tarpc::{client, context, serde_transport};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::{
+    self,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+};
+use tokio_rustls::TlsConnector;
 use tokio_serde::formats::Bincode;
 
 // ---------------------------------------------------------
@@ -15,9 +24,20 @@ pub struct ResultSet {
     pub rows: Vec<Vec<String>>,
 }
 
+// One entry per statement submitted to execute_batch, in order. Only
+// populated when the whole batch commits successfully.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct BatchResult {
+    pub results: Vec<ResultSet>,
+}
+
 #[tarpc::service]
 pub trait DatabaseProxy {
     async fn execute_query(tenant_id: String, sql: String) -> Result<ResultSet, String>;
+    async fn execute_batch(
+        tenant_id: String,
+        statements: Vec<String>,
+    ) -> Result<BatchResult, String>;
 }
 
 async fn run_query(
@@ -31,20 +51,109 @@ async fn run_query(
         .map_err(anyhow::Error::msg)
 }
 
+// Runs multiple statements atomically: all commit together, or none do.
+// Useful when a bug or partial failure part-way through must not leave the
+// tenant's database in an inconsistent state.
+async fn run_batch(
+    client: &DatabaseProxyClient,
+    tenant_id: String,
+    statements: Vec<&str>,
+) -> anyhow::Result<BatchResult> {
+    let statements = statements.into_iter().map(str::to_string).collect();
+    client
+        .execute_batch(context::current(), tenant_id, statements)
+        .await?
+        .map_err(anyhow::Error::msg)
+}
+
 // ---------------------------------------------------------
-// 2. Standalone Client Application
+// 2. mTLS connection helpers
+// ---------------------------------------------------------
+// The server requires client-cert auth (see src/main.rs), so this sample
+// connects the same way any real caller must: present a certificate signed
+// by the CA the server trusts, and verify the server's own certificate
+// against a CA the client trusts. Paths are sourced from env vars so this
+// example stays runnable against any cert set, not just a hardcoded pair.
+fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let data = std::fs::read(path).with_context(|| format!("reading TLS cert file {path}"))?;
+    let certs = rustls_pemfile::certs(&mut data.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("parsing TLS cert file {path}"))?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificates found in {path}");
+    }
+    Ok(certs)
+}
+
+fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
+    let data = std::fs::read(path).with_context(|| format!("reading TLS key file {path}"))?;
+    let mut reader = data.as_slice();
+    loop {
+        match rustls_pemfile::read_one(&mut reader)
+            .with_context(|| format!("parsing TLS key file {path}"))?
+        {
+            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
+            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
+            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
+            None => break,
+            _ => continue,
+        }
+    }
+    anyhow::bail!("no private key found in {path}")
+}
+
+// Reads PROXYDB_TLS_CLIENT_CERT / _CLIENT_KEY / _SERVER_CA / _SERVER_NAME and
+// opens an mTLS connection to the proxy, returning a ready-to-use client.
+async fn connect_tls(
+    server_addr: (std::net::IpAddr, u16),
+) -> anyhow::Result<DatabaseProxyClient> {
+    let client_cert_path =
+        std::env::var("PROXYDB_TLS_CLIENT_CERT").context("PROXYDB_TLS_CLIENT_CERT must be set")?;
+    let client_key_path =
+        std::env::var("PROXYDB_TLS_CLIENT_KEY").context("PROXYDB_TLS_CLIENT_KEY must be set")?;
+    let server_ca_path =
+        std::env::var("PROXYDB_TLS_SERVER_CA").context("PROXYDB_TLS_SERVER_CA must be set")?;
+    let server_name =
+        std::env::var("PROXYDB_TLS_SERVER_NAME").unwrap_or_else(|_| "localhost".to_string());
+
+    let mut root_store = rustls::RootCertStore::empty();
+    for root in load_certs(&server_ca_path)? {
+        root_store
+            .add(root)
+            .context("adding server CA certificate to trust store")?;
+    }
+
+    let client_certs = load_certs(&client_cert_path)?;
+    let client_key = load_private_key(&client_key_path)?;
+
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_client_auth_cert(client_certs, client_key)
+        .context("invalid client TLS certificate/key pair")?;
+
+    let domain = ServerName::try_from(server_name).context("invalid PROXYDB_TLS_SERVER_NAME")?;
+    let connector = TlsConnector::from(Arc::new(config));
+
+    let stream = TcpStream::connect(server_addr).await?;
+    let tls_stream = connector.connect(domain, stream).await?;
+
+    let mut codec_builder = LengthDelimitedCodec::builder();
+    codec_builder.max_frame_length(usize::MAX);
+    let transport = serde_transport::new(codec_builder.new_framed(tls_stream), Bincode::default());
+
+    Ok(DatabaseProxyClient::new(client::Config::default(), transport).spawn())
+}
+
+// ---------------------------------------------------------
+// 3. Standalone Client Application
 // ---------------------------------------------------------
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000);
-    
-    println!("⏳ Connecting to tarpc Turso Proxy at {}:{}...", server_addr.0, server_addr.1);
-    
-    // Connect to the proxy server using Bincode serialization over TCP
-    let transport = tarpc::serde_transport::tcp::connect(server_addr, Bincode::default).await?;
-    
-    // Instantiate the auto-generated Client struct
-    let client = DatabaseProxyClient::new(client::Config::default(), transport).spawn();
+
+    println!("⏳ Connecting (mTLS) to tarpc Turso Proxy at {}:{}...", server_addr.0, server_addr.1);
+
+    let client = connect_tls(server_addr).await?;
     
     // We'll use a new tenant for this test
     let tenant = "tenant_beta".to_string();
@@ -61,6 +170,38 @@ async fn main() -> anyhow::Result<()> {
         "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, role TEXT);",
     )
     .await?;
+
+    // Batch example: multiple statements committed atomically in one
+    // round-trip. All three inserts land together, or none do.
+    println!("➤ Sending an atomic batch (3 INSERTs)...");
+    let batch = run_batch(
+        &client,
+        tenant.clone(),
+        vec![
+            "INSERT INTO users (name, role) VALUES ('Alice', 'Admin');",
+            "INSERT INTO users (name, role) VALUES ('Bob', 'Editor');",
+            "INSERT INTO users (name, role) VALUES ('Carol', 'Viewer');",
+        ],
+    )
+    .await?;
+    println!("✅ Batch committed, {} statement results returned", batch.results.len());
+
+    // Rollback example: the second statement is invalid SQL, so the whole
+    // batch (including the otherwise-valid first INSERT) is rolled back.
+    println!("➤ Sending a batch with a deliberately failing statement...");
+    match run_batch(
+        &client,
+        tenant.clone(),
+        vec![
+            "INSERT INTO users (name, role) VALUES ('Dave', 'Admin');",
+            "INSERT INTO not_a_real_table VALUES (1);",
+        ],
+    )
+    .await
+    {
+        Ok(_) => eprintln!("⚠️ expected the batch to fail, but it succeeded"),
+        Err(err) => println!("✅ Batch rolled back as expected: {}", err),
+    }
 
     let limit = 1000;
 
