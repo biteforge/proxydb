@@ -34,6 +34,11 @@ metrics = "0.24.6"
 # so we don't need this crate's built-in HTTP listener/push-gateway (which
 # would otherwise pull in a second TLS stack).
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+uuid = { version = "1.23.4", features = ["v4"] }
+
+[[bin]]
+name = "proxydb-client-transaction-example"
+path = "sample/client/transaction_example.rs"
 
 [dev-dependencies]
 tempfile = "3.27.0"

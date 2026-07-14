@@ -1,5 +1,5 @@
 use futures::prelude::*;
-use proxydb::{DatabaseProxy, DatabaseProxyClient};
+use proxydb::{DatabaseProxy, DatabaseProxyClient, ProxyServer};
 use tarpc::server::{self, Channel};
 use tarpc::client;
 
@@ -8,20 +8,30 @@ use tarpc::client;
 // The TempDir must be kept alive for the duration of the test — its Drop
 // deletes the directory.
 pub async fn spawn_test_server() -> (DatabaseProxyClient, tempfile::TempDir) {
+    let (client, _proxy, data_dir) = spawn_test_server_with_handle().await;
+    (client, data_dir)
+}
+
+// Same as spawn_test_server, but also returns the ProxyServer handle
+// directly — needed by tests that drive server-internal behavior (e.g. the
+// idle-transaction eviction sweep) that isn't reachable through the RPC
+// surface alone.
+pub async fn spawn_test_server_with_handle() -> (DatabaseProxyClient, ProxyServer, tempfile::TempDir)
+{
     let data_dir = tempfile::tempdir().expect("create temp data dir");
-    let proxy = proxydb::ProxyServer::new(data_dir.path());
+    let proxy = ProxyServer::new(data_dir.path());
 
     let (client_transport, server_transport) = tarpc::transport::channel::unbounded();
 
     let channel = server::BaseChannel::with_defaults(server_transport);
     tokio::spawn(
         channel
-            .execute(proxy.serve())
+            .execute(proxy.clone().serve())
             .for_each(|response| async move {
                 tokio::spawn(response);
             }),
     );
 
     let client = DatabaseProxyClient::new(client::Config::default(), client_transport).spawn();
-    (client, data_dir)
+    (client, proxy, data_dir)
 }

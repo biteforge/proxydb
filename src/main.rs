@@ -46,6 +46,33 @@ fn spawn_idle_eviction_sweep(server: ProxyServer, idle_timeout: Duration) {
 }
 
 // ---------------------------------------------------------
+// 1b. Idle transaction eviction
+// ---------------------------------------------------------
+// An open interactive transaction (begin_transaction) holds its tenant's
+// connection lock server-side until commit/rollback, blocking every other
+// request for that tenant. This sweep force-rolls-back any transaction that
+// has gone quiet for `timeout`, bounding how long a forgotten commit/
+// rollback (or a client that just disconnected mid-transaction) can wedge a
+// tenant. Deliberately a much shorter default than the idle-connection
+// sweep above.
+fn spawn_tx_timeout_sweep(server: ProxyServer, timeout: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            ticker.tick().await;
+            let expired = server.evict_expired_transactions(timeout).await;
+            if expired > 0 {
+                tracing::info!(
+                    expired,
+                    remaining = server.open_transaction_count(),
+                    "force-rolled-back expired transactions"
+                );
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------
 // 2. Graceful shutdown signal
 // ---------------------------------------------------------
 async fn shutdown_signal() {
@@ -102,6 +129,7 @@ async fn readyz(State(state): State<MetricsState>) -> impl IntoResponse {
 
 async fn metrics_handler(State(state): State<MetricsState>) -> String {
     metrics::gauge!("proxydb_cached_connections").set(state.server.cached_tenant_count() as f64);
+    metrics::gauge!("proxydb_open_transactions").set(state.server.open_transaction_count() as f64);
     state.prometheus_handle.render()
 }
 
@@ -216,6 +244,12 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(1800);
     spawn_idle_eviction_sweep(server_state.clone(), Duration::from_secs(idle_timeout_secs));
 
+    let tx_timeout_secs: u64 = std::env::var("PROXYDB_TX_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    spawn_tx_timeout_sweep(server_state.clone(), Duration::from_secs(tx_timeout_secs));
+
     let prometheus_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
         .context("failed to install Prometheus recorder")?;
@@ -292,7 +326,10 @@ async fn main() -> anyhow::Result<()> {
     })
     .await;
 
-    tracing::info!("in-flight requests drained; running final WAL checkpoint");
+    tracing::info!("in-flight requests drained; rolling back abandoned transactions");
+    server_state.rollback_all_transactions().await;
+
+    tracing::info!("running final WAL checkpoint");
     server_state.checkpoint_all().await;
 
     tracing::info!("shutdown complete");

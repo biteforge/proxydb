@@ -1,12 +1,15 @@
 use dashmap::DashMap;
-use libsql::{Builder, Connection, TransactionBehavior, Value};
+use libsql::{Builder, Connection, Transaction, TransactionBehavior, Value};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tarpc::context;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use uuid::Uuid;
+
+pub mod client;
 
 // ---------------------------------------------------------
 // 1. Optimized Data Structures
@@ -27,9 +30,23 @@ pub struct BatchResult {
     pub results: Vec<ResultSet>,
 }
 
+// Returned by mutating statements (`execute`/`tx_execute`) instead of a
+// ResultSet, mirroring sqlx's QueryResult: how many rows changed, and the
+// rowid SQLite assigned to the most recent INSERT on this connection.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ExecuteResult {
+    pub rows_affected: u64,
+    pub last_insert_rowid: i64,
+}
+
 // ---------------------------------------------------------
 // 2. The RPC Contract
 // ---------------------------------------------------------
+// New methods are appended, never inserted, after execute_batch: tarpc
+// derives each method's wire discriminant from its position in this trait,
+// and sample/client/client.rs keeps its own hand-duplicated copy — inserting
+// a method in the middle would silently shift discriminants for every
+// method declared after it.
 #[tarpc::service]
 pub trait DatabaseProxy {
     async fn execute_query(tenant_id: String, sql: String) -> Result<ResultSet, String>;
@@ -37,6 +54,20 @@ pub trait DatabaseProxy {
         tenant_id: String,
         statements: Vec<String>,
     ) -> Result<BatchResult, String>;
+    // Autocommit single statement, like execute_query, but for
+    // INSERT/UPDATE/DELETE: returns affected-row metadata instead of rows.
+    async fn execute(tenant_id: String, sql: String) -> Result<ExecuteResult, String>;
+    // Interactive transaction: begin_transaction opens a transaction on the
+    // tenant's connection and holds it open — across as many tx_query/
+    // tx_execute round-trips as the caller wants — until commit_transaction
+    // or rollback_transaction ends it (or the server's idle-transaction
+    // timeout force-rolls it back). Unlike execute_batch, the caller can
+    // read a row and decide the next statement based on it.
+    async fn begin_transaction(tenant_id: String) -> Result<String, String>;
+    async fn tx_query(tx_id: String, sql: String) -> Result<ResultSet, String>;
+    async fn tx_execute(tx_id: String, sql: String) -> Result<ExecuteResult, String>;
+    async fn commit_transaction(tx_id: String) -> Result<(), String>;
+    async fn rollback_transaction(tx_id: String) -> Result<(), String>;
 }
 
 // ---------------------------------------------------------
@@ -49,6 +80,8 @@ pub const ERR_DB_CONNECT: &str = "DB Connect Error: ";
 pub const ERR_SQL: &str = "SQL Error: ";
 pub const ERR_TX_BEGIN: &str = "Transaction Begin Error: ";
 pub const ERR_TX_COMMIT: &str = "Transaction Commit Error: ";
+pub const ERR_TX_ROLLBACK: &str = "Transaction Rollback Error: ";
+pub const ERR_TX_NOT_FOUND: &str = "Transaction Not Found: ";
 pub const ERR_INVALID_TENANT: &str = "Invalid Tenant ID: ";
 pub const ERR_VALIDATION: &str = "Validation Error: ";
 
@@ -92,14 +125,18 @@ enum TenantState {
 }
 
 struct TenantEntry {
-    state: Mutex<TenantState>,
+    // Arc'd so begin_transaction can take an *owned* lock guard
+    // (`lock_owned()`) that outlives a single RPC call and can be stashed
+    // inside a TxSession across the several round-trips an interactive
+    // transaction spans.
+    state: Arc<Mutex<TenantState>>,
     last_accessed: AtomicU64,
 }
 
 impl TenantEntry {
     fn new() -> Self {
         TenantEntry {
-            state: Mutex::new(TenantState::Empty),
+            state: Arc::new(Mutex::new(TenantState::Empty)),
             last_accessed: AtomicU64::new(now_millis()),
         }
     }
@@ -119,12 +156,38 @@ fn now_millis() -> u64 {
 const MAX_BATCH_STATEMENTS: usize = 1000;
 
 // ---------------------------------------------------------
+// 5b. Interactive transaction sessions
+// ---------------------------------------------------------
+// One entry per open begin_transaction, keyed by a server-generated tx_id.
+// `_tenant_guard` is the tenant's connection lock, acquired for the whole
+// life of the session — it's what makes tx_query/tx_execute calls exclusive
+// against execute_query/execute_batch/other transactions on the same
+// tenant, and it's released (unblocking the tenant) when the session is
+// dropped, whether that's via commit, rollback, or the idle-transaction
+// timeout sweep. `tx` is behind its own Mutex (separate from the tenant
+// guard) so commit/rollback can `.take()` it out to consume it by value,
+// and so concurrent tx_query/tx_execute calls on the same tx_id don't race.
+struct TxSession {
+    tx: Mutex<Option<Transaction>>,
+    tenant_id: String,
+    _tenant_guard: OwnedMutexGuard<TenantState>,
+    last_activity: AtomicU64,
+}
+
+impl TxSession {
+    fn touch(&self) {
+        self.last_activity.store(now_millis(), Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------
 // 6. Server Implementation
 // ---------------------------------------------------------
 #[derive(Clone)]
 pub struct ProxyServer {
     data_dir: Arc<PathBuf>,
     connection_cache: Arc<DashMap<String, Arc<TenantEntry>>>,
+    tx_sessions: Arc<DashMap<String, Arc<TxSession>>>,
 }
 
 impl ProxyServer {
@@ -135,11 +198,76 @@ impl ProxyServer {
         ProxyServer {
             data_dir: Arc::new(data_dir.into()),
             connection_cache: Arc::new(DashMap::new()),
+            tx_sessions: Arc::new(DashMap::new()),
         }
     }
 
     pub fn cached_tenant_count(&self) -> usize {
         self.connection_cache.len()
+    }
+
+    pub fn open_transaction_count(&self) -> usize {
+        self.tx_sessions.len()
+    }
+
+    // Force-rolls-back any tx_session whose last activity is older than
+    // `timeout`, freeing the tenant lock it was holding. Returns how many
+    // were expired. A plain method (not a spawned task) so tests can call it
+    // directly instead of waiting on a real timer; src/main.rs drives it
+    // from a periodic sweep, same shape as evict_idle.
+    pub async fn evict_expired_transactions(&self, timeout: Duration) -> usize {
+        let cutoff = now_millis().saturating_sub(timeout.as_millis() as u64);
+        let expired: Vec<String> = self
+            .tx_sessions
+            .iter()
+            .filter(|entry| entry.value().last_activity.load(Ordering::Relaxed) <= cutoff)
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        for tx_id in &expired {
+            self.rollback_session(tx_id, "expired (idle-transaction timeout)")
+                .await;
+        }
+
+        if !expired.is_empty() {
+            metrics::counter!("proxydb_transactions_expired_total").increment(expired.len() as u64);
+        }
+        expired.len()
+    }
+
+    // Force-rolls-back every remaining open transaction. Called right
+    // before checkpoint_all() during shutdown: by then every tarpc channel
+    // has already drained (clients disconnected), so anything still open
+    // here is necessarily abandoned, not a live client mid-transaction —
+    // otherwise checkpoint_all() would hang waiting on a tenant lock a
+    // stuck transaction is still holding.
+    pub async fn rollback_all_transactions(&self) {
+        let ids: Vec<String> = self.tx_sessions.iter().map(|e| e.key().clone()).collect();
+        for tx_id in &ids {
+            self.rollback_session(tx_id, "shutdown").await;
+        }
+    }
+
+    // Shared by evict_expired_transactions and rollback_all_transactions:
+    // removes the session from the map first (so no new tx_query/tx_execute
+    // can start against it), takes the Transaction out, and rolls it back
+    // best-effort. Dropping the returned session afterward releases
+    // _tenant_guard, unblocking the tenant.
+    async fn rollback_session(&self, tx_id: &str, reason: &str) {
+        let Some((_, session)) = self.tx_sessions.remove(tx_id) else {
+            return;
+        };
+        let tx = {
+            let mut guard = session.tx.lock().await;
+            guard.take()
+        };
+        if let Some(tx) = tx {
+            if let Err(e) = tx.rollback().await {
+                tracing::warn!(tenant_id = %session.tenant_id, tx_id, reason, error = %e, "failed to rollback transaction");
+                return;
+            }
+        }
+        tracing::warn!(tenant_id = %session.tenant_id, tx_id, reason, "transaction auto-rolled-back");
     }
 
     // Drops tenant entries idle longer than `idle_timeout`, returning how
@@ -373,6 +501,204 @@ impl DatabaseProxy for ProxyServer {
         .await;
 
         Self::finish_request("execute_batch", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx, sql), fields(tenant_id = %tenant_id))]
+    async fn execute(
+        self,
+        _ctx: context::Context,
+        tenant_id: String,
+        sql: String,
+    ) -> Result<ExecuteResult, String> {
+        let start = Instant::now();
+
+        let result = async {
+            validate_tenant_id(&tenant_id)?;
+
+            let entry = self.tenant_entry(&tenant_id);
+            let mut guard = entry.state.lock().await;
+            let conn = self.get_or_open_connection(&tenant_id, &mut guard).await?;
+
+            let rows_affected = conn
+                .execute(&sql, ())
+                .await
+                .map_err(|e| format!("{ERR_SQL}{e}"))?;
+            let last_insert_rowid = conn.last_insert_rowid();
+
+            entry.touch();
+            Ok(ExecuteResult {
+                rows_affected,
+                last_insert_rowid,
+            })
+        }
+        .await;
+
+        Self::finish_request("execute", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    async fn begin_transaction(
+        self,
+        _ctx: context::Context,
+        tenant_id: String,
+    ) -> Result<String, String> {
+        let start = Instant::now();
+
+        let result = async {
+            validate_tenant_id(&tenant_id)?;
+
+            let entry = self.tenant_entry(&tenant_id);
+            // Owned guard (vs. entry.state.lock() elsewhere): this one has
+            // to outlive the current RPC call and get stashed in the
+            // TxSession, since the transaction it protects spans however
+            // many tx_query/tx_execute calls the caller makes next.
+            let mut guard = entry.state.clone().lock_owned().await;
+            let conn = self.get_or_open_connection(&tenant_id, &mut guard).await?;
+
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await
+                .map_err(|e| format!("{ERR_TX_BEGIN}{e}"))?;
+
+            let tx_id = Uuid::new_v4().to_string();
+            let session = Arc::new(TxSession {
+                tx: Mutex::new(Some(tx)),
+                tenant_id: tenant_id.clone(),
+                _tenant_guard: guard,
+                last_activity: AtomicU64::new(now_millis()),
+            });
+            self.tx_sessions.insert(tx_id.clone(), session);
+            entry.touch();
+            Ok(tx_id)
+        }
+        .await;
+
+        Self::finish_request("begin_transaction", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx, sql), fields(tx_id = %tx_id))]
+    async fn tx_query(
+        self,
+        _ctx: context::Context,
+        tx_id: String,
+        sql: String,
+    ) -> Result<ResultSet, String> {
+        let start = Instant::now();
+
+        let result = async {
+            let session = self
+                .tx_sessions
+                .get(&tx_id)
+                .map(|entry| entry.value().clone())
+                .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            let guard = session.tx.lock().await;
+            let tx = guard
+                .as_ref()
+                .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            let rows = tx
+                .query(&sql, ())
+                .await
+                .map_err(|e| format!("{ERR_SQL}{e}"))?;
+            let result = Self::collect_result_set(rows).await?;
+            drop(guard);
+            session.touch();
+            Ok(result)
+        }
+        .await;
+
+        Self::finish_request("tx_query", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx, sql), fields(tx_id = %tx_id))]
+    async fn tx_execute(
+        self,
+        _ctx: context::Context,
+        tx_id: String,
+        sql: String,
+    ) -> Result<ExecuteResult, String> {
+        let start = Instant::now();
+
+        let result = async {
+            let session = self
+                .tx_sessions
+                .get(&tx_id)
+                .map(|entry| entry.value().clone())
+                .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            let guard = session.tx.lock().await;
+            let tx = guard
+                .as_ref()
+                .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            let rows_affected = tx
+                .execute(&sql, ())
+                .await
+                .map_err(|e| format!("{ERR_SQL}{e}"))?;
+            let last_insert_rowid = tx.last_insert_rowid();
+            drop(guard);
+            session.touch();
+            Ok(ExecuteResult {
+                rows_affected,
+                last_insert_rowid,
+            })
+        }
+        .await;
+
+        Self::finish_request("tx_execute", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx), fields(tx_id = %tx_id))]
+    async fn commit_transaction(self, _ctx: context::Context, tx_id: String) -> Result<(), String> {
+        let start = Instant::now();
+
+        let result = async {
+            let (_, session) = self
+                .tx_sessions
+                .remove(&tx_id)
+                .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            let tx = {
+                let mut guard = session.tx.lock().await;
+                guard.take()
+            }
+            .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            tx.commit().await.map_err(|e| format!("{ERR_TX_COMMIT}{e}"))
+        }
+        .await;
+
+        Self::finish_request("commit_transaction", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx), fields(tx_id = %tx_id))]
+    async fn rollback_transaction(
+        self,
+        _ctx: context::Context,
+        tx_id: String,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+
+        let result = async {
+            let (_, session) = self
+                .tx_sessions
+                .remove(&tx_id)
+                .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            let tx = {
+                let mut guard = session.tx.lock().await;
+                guard.take()
+            }
+            .ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
+
+            tx.rollback()
+                .await
+                .map_err(|e| format!("{ERR_TX_ROLLBACK}{e}"))
+        }
+        .await;
+
+        Self::finish_request("rollback_transaction", result, start.elapsed())
     }
 }
 

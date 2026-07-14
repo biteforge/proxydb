@@ -1584,6 +1584,7 @@ dependencies = [
  "tokio-serde",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

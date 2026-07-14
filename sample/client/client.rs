@@ -31,6 +31,22 @@ pub struct BatchResult {
     pub results: Vec<ResultSet>,
 }
 
+// Returned by mutating statements (execute/tx_execute) instead of a
+// ResultSet: how many rows changed, and the rowid SQLite assigned to the
+// most recent INSERT on this connection.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ExecuteResult {
+    pub rows_affected: u64,
+    pub last_insert_rowid: i64,
+}
+
+// New methods are appended, never inserted, after execute_batch — tarpc
+// derives each method's wire discriminant from its position in this trait,
+// so this copy must track src/lib.rs's method order exactly, even though
+// this sample's own main() below only exercises the raw/duplicated-trait
+// style and doesn't call the transaction methods itself. See
+// sample/client/transaction_example.rs for a worked example of begin/
+// commit/rollback via the proxydb::client ergonomic wrapper.
 #[tarpc::service]
 pub trait DatabaseProxy {
     async fn execute_query(tenant_id: String, sql: String) -> Result<ResultSet, String>;
@@ -38,6 +54,12 @@ pub trait DatabaseProxy {
         tenant_id: String,
         statements: Vec<String>,
     ) -> Result<BatchResult, String>;
+    async fn execute(tenant_id: String, sql: String) -> Result<ExecuteResult, String>;
+    async fn begin_transaction(tenant_id: String) -> Result<String, String>;
+    async fn tx_query(tx_id: String, sql: String) -> Result<ResultSet, String>;
+    async fn tx_execute(tx_id: String, sql: String) -> Result<ExecuteResult, String>;
+    async fn commit_transaction(tx_id: String) -> Result<(), String>;
+    async fn rollback_transaction(tx_id: String) -> Result<(), String>;
 }
 
 async fn run_query(
