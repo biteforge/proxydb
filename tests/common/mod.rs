@@ -1,7 +1,7 @@
 use futures::prelude::*;
 use proxydb::{DatabaseProxy, DatabaseProxyClient, ProxyServer};
-use tarpc::server::{self, Channel};
 use tarpc::client;
+use tarpc::server::{self, Channel};
 
 // Spins up a real ProxyServer against an isolated temp data directory,
 // connected to a client over an in-process channel (no network/TLS needed).

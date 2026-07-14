@@ -4,11 +4,11 @@ use std::sync::Arc;
 use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
 use tarpc::{client, context, serde_transport};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{
     self,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
 };
-use tokio_rustls::TlsConnector;
 use tokio_serde::formats::Bincode;
 
 // ---------------------------------------------------------
@@ -18,10 +18,19 @@ use tokio_serde::formats::Bincode;
 // In a production environment, you would typically place this trait
 // in a shared library crate (e.g., `src/lib.rs`) that both the
 // server and client binaries import.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum ProxyValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ResultSet {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<ProxyValue>>,
 }
 
 // One entry per statement submitted to execute_batch, in order. Only
@@ -49,15 +58,31 @@ pub struct ExecuteResult {
 // commit/rollback via the proxydb::client ergonomic wrapper.
 #[tarpc::service]
 pub trait DatabaseProxy {
-    async fn execute_query(tenant_id: String, sql: String) -> Result<ResultSet, String>;
+    async fn execute_query(
+        tenant_id: String,
+        sql: String,
+        params: Vec<ProxyValue>,
+    ) -> Result<ResultSet, String>;
     async fn execute_batch(
         tenant_id: String,
-        statements: Vec<String>,
+        statements: Vec<(String, Vec<ProxyValue>)>,
     ) -> Result<BatchResult, String>;
-    async fn execute(tenant_id: String, sql: String) -> Result<ExecuteResult, String>;
+    async fn execute(
+        tenant_id: String,
+        sql: String,
+        params: Vec<ProxyValue>,
+    ) -> Result<ExecuteResult, String>;
     async fn begin_transaction(tenant_id: String) -> Result<String, String>;
-    async fn tx_query(tx_id: String, sql: String) -> Result<ResultSet, String>;
-    async fn tx_execute(tx_id: String, sql: String) -> Result<ExecuteResult, String>;
+    async fn tx_query(
+        tx_id: String,
+        sql: String,
+        params: Vec<ProxyValue>,
+    ) -> Result<ResultSet, String>;
+    async fn tx_execute(
+        tx_id: String,
+        sql: String,
+        params: Vec<ProxyValue>,
+    ) -> Result<ExecuteResult, String>;
     async fn commit_transaction(tx_id: String) -> Result<(), String>;
     async fn rollback_transaction(tx_id: String) -> Result<(), String>;
 }
@@ -68,7 +93,7 @@ async fn run_query(
     sql: &str,
 ) -> anyhow::Result<ResultSet> {
     client
-        .execute_query(context::current(), tenant_id, sql.to_string())
+        .execute_query(context::current(), tenant_id, sql.to_string(), vec![])
         .await?
         .map_err(anyhow::Error::msg)
 }
@@ -81,7 +106,10 @@ async fn run_batch(
     tenant_id: String,
     statements: Vec<&str>,
 ) -> anyhow::Result<BatchResult> {
-    let statements = statements.into_iter().map(str::to_string).collect();
+    let statements = statements
+        .into_iter()
+        .map(|sql| (sql.to_string(), vec![]))
+        .collect();
     client
         .execute_batch(context::current(), tenant_id, statements)
         .await?
@@ -126,9 +154,7 @@ fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
 
 // Reads PROXYDB_TLS_CLIENT_CERT / _CLIENT_KEY / _SERVER_CA / _SERVER_NAME and
 // opens an mTLS connection to the proxy, returning a ready-to-use client.
-async fn connect_tls(
-    server_addr: (std::net::IpAddr, u16),
-) -> anyhow::Result<DatabaseProxyClient> {
+async fn connect_tls(server_addr: (std::net::IpAddr, u16)) -> anyhow::Result<DatabaseProxyClient> {
     let client_cert_path =
         std::env::var("PROXYDB_TLS_CLIENT_CERT").context("PROXYDB_TLS_CLIENT_CERT must be set")?;
     let client_key_path =
@@ -173,10 +199,13 @@ async fn connect_tls(
 async fn main() -> anyhow::Result<()> {
     let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000);
 
-    println!("⏳ Connecting (mTLS) to tarpc Turso Proxy at {}:{}...", server_addr.0, server_addr.1);
+    println!(
+        "⏳ Connecting (mTLS) to tarpc Turso Proxy at {}:{}...",
+        server_addr.0, server_addr.1
+    );
 
     let client = connect_tls(server_addr).await?;
-    
+
     // We'll use a new tenant for this test
     let tenant = "tenant_beta".to_string();
 
@@ -206,7 +235,10 @@ async fn main() -> anyhow::Result<()> {
         ],
     )
     .await?;
-    println!("✅ Batch committed, {} statement results returned", batch.results.len());
+    println!(
+        "✅ Batch committed, {} statement results returned",
+        batch.results.len()
+    );
 
     // Rollback example: the second statement is invalid SQL, so the whole
     // batch (including the otherwise-valid first INSERT) is rolled back.
@@ -248,7 +280,13 @@ async fn main() -> anyhow::Result<()> {
     let select_task = tokio::spawn(async move {
         for i in 1..=limit {
             println!("➤ Sending Query {} (SELECT)...", i);
-            if let Err(err) = run_query(&client_select, tenant_select.clone(), "SELECT * FROM users;").await {
+            if let Err(err) = run_query(
+                &client_select,
+                tenant_select.clone(),
+                "SELECT * FROM users;",
+            )
+            .await
+            {
                 eprintln!("SELECT failed at iteration {}: {}", i, err);
                 break;
             }

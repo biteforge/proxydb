@@ -2,7 +2,7 @@ mod common;
 
 use common::{spawn_test_server, spawn_test_server_with_handle};
 use proxydb::client::ProxyClient;
-use proxydb::ERR_TX_NOT_FOUND;
+use proxydb::{ERR_TX_NOT_FOUND, ProxyValue};
 use std::time::Duration;
 use tarpc::context;
 
@@ -12,6 +12,7 @@ async fn create_table(client: &proxydb::DatabaseProxyClient, tenant: &str) {
             context::current(),
             tenant.to_string(),
             "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -24,11 +25,12 @@ async fn row_count(client: &proxydb::DatabaseProxyClient, tenant: &str) -> i64 {
             context::current(),
             tenant.to_string(),
             "SELECT COUNT(*) FROM t;".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
         .expect("select count");
-    result.rows[0][0].parse().expect("count is an integer")
+    result.rows[0][0].as_i64().expect("count is an integer")
 }
 
 #[tokio::test]
@@ -47,6 +49,7 @@ async fn commit_persists_writes() {
             context::current(),
             tx_id.clone(),
             "INSERT INTO t (name) VALUES ('a');".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -77,6 +80,7 @@ async fn rollback_discards_writes() {
             context::current(),
             tx_id.clone(),
             "INSERT INTO t (name) VALUES ('should-not-persist');".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -107,6 +111,7 @@ async fn tx_query_sees_own_uncommitted_writes() {
             context::current(),
             tx_id.clone(),
             "INSERT INTO t (name) VALUES ('a');".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -117,17 +122,59 @@ async fn tx_query_sees_own_uncommitted_writes() {
             context::current(),
             tx_id.clone(),
             "SELECT COUNT(*) FROM t;".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
         .expect("select inside transaction");
-    assert_eq!(result.rows[0][0], "1");
+    assert_eq!(result.rows[0][0], ProxyValue::Integer(1));
 
     client
         .rollback_transaction(context::current(), tx_id)
         .await
         .expect("rpc call")
         .expect("rollback");
+}
+
+#[tokio::test]
+async fn tx_query_and_tx_execute_accept_bound_parameters() {
+    let (client, _data_dir) = spawn_test_server().await;
+    create_table(&client, "tenant").await;
+
+    let tx_id = client
+        .begin_transaction(context::current(), "tenant".to_string())
+        .await
+        .expect("rpc call")
+        .expect("begin transaction");
+
+    client
+        .tx_execute(
+            context::current(),
+            tx_id.clone(),
+            "INSERT INTO t (name) VALUES (?);".to_string(),
+            vec![ProxyValue::Text("a".to_string())],
+        )
+        .await
+        .expect("rpc call")
+        .expect("parameterized insert inside transaction");
+
+    let result = client
+        .tx_query(
+            context::current(),
+            tx_id.clone(),
+            "SELECT name FROM t WHERE name = ?;".to_string(),
+            vec![ProxyValue::Text("a".to_string())],
+        )
+        .await
+        .expect("rpc call")
+        .expect("parameterized select inside transaction");
+    assert_eq!(result.rows, vec![vec![ProxyValue::Text("a".to_string())]]);
+
+    client
+        .commit_transaction(context::current(), tx_id)
+        .await
+        .expect("rpc call")
+        .expect("commit");
 }
 
 #[tokio::test]
@@ -151,6 +198,7 @@ async fn open_transaction_does_not_block_other_tenants() {
             context::current(),
             "tenant_b".to_string(),
             "INSERT INTO t (name) VALUES ('b');".to_string(),
+            vec![],
         ),
     )
     .await
@@ -172,7 +220,12 @@ async fn unknown_tx_id_errors() {
     let bogus = "not-a-real-tx-id".to_string();
 
     let err = client
-        .tx_query(context::current(), bogus.clone(), "SELECT 1;".to_string())
+        .tx_query(
+            context::current(),
+            bogus.clone(),
+            "SELECT 1;".to_string(),
+            vec![],
+        )
         .await
         .expect("rpc call")
         .expect_err("tx_query on unknown tx_id should fail");
@@ -234,6 +287,7 @@ async fn expired_transaction_is_force_rolled_back() {
             context::current(),
             tx_id.clone(),
             "INSERT INTO t (name) VALUES ('should-not-persist');".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -254,7 +308,7 @@ async fn expired_transaction_is_force_rolled_back() {
     .expect("tenant lock should have been released by the expired transaction");
 
     let err = client
-        .tx_query(context::current(), tx_id, "SELECT 1;".to_string())
+        .tx_query(context::current(), tx_id, "SELECT 1;".to_string(), vec![])
         .await
         .expect("rpc call")
         .expect_err("expired tx_id should no longer be usable");
@@ -271,6 +325,7 @@ async fn execute_returns_rows_affected_and_last_insert_rowid() {
             context::current(),
             "tenant".to_string(),
             "INSERT INTO t (name) VALUES ('a');".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -283,6 +338,7 @@ async fn execute_returns_rows_affected_and_last_insert_rowid() {
             context::current(),
             "tenant".to_string(),
             "UPDATE t SET name = 'b' WHERE name = 'a';".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -306,6 +362,7 @@ async fn tx_execute_returns_rows_affected_and_last_insert_rowid() {
             context::current(),
             tx_id.clone(),
             "INSERT INTO t (name) VALUES ('a');".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -326,46 +383,58 @@ async fn proxy_client_ergonomic_wrapper_commit_and_rollback() {
     let client = ProxyClient::new(raw_client, "tenant");
 
     client
-        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);")
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);", &[])
         .await
         .expect("create table");
 
     // Commit path: a write inside the transaction is visible to a read on
     // the same transaction before commit, and to the outer client after.
     let tx = client.begin().await.expect("begin");
-    tx.execute("INSERT INTO t (name) VALUES ('a');")
+    tx.execute("INSERT INTO t (name) VALUES (?);", &[ProxyValue::from("a")])
         .await
         .expect("insert inside transaction");
     let seen_inside = tx
-        .get("SELECT name FROM t WHERE name = 'a';")
+        .get(
+            "SELECT name FROM t WHERE name = ?;",
+            &[ProxyValue::from("a")],
+        )
         .await
         .expect("get inside transaction");
-    assert_eq!(seen_inside.expect("row visible inside tx").get("name"), Some("a"));
+    assert_eq!(
+        seen_inside.expect("row visible inside tx").get("name"),
+        Some(&ProxyValue::Text("a".to_string()))
+    );
     tx.commit().await.expect("commit");
 
     let row = client
-        .get("SELECT name FROM t WHERE name = 'a';")
+        .get(
+            "SELECT name FROM t WHERE name = ?;",
+            &[ProxyValue::from("a")],
+        )
         .await
         .expect("get after commit")
         .expect("row should exist after commit");
-    assert_eq!(row.get("name"), Some("a"));
+    assert_eq!(row.get("name"), Some(&ProxyValue::Text("a".to_string())));
 
     // Rollback path: the write never becomes visible outside the
     // transaction.
     let tx = client.begin().await.expect("begin");
-    tx.execute("INSERT INTO t (name) VALUES ('b');")
+    tx.execute("INSERT INTO t (name) VALUES (?);", &[ProxyValue::from("b")])
         .await
         .expect("insert inside transaction");
     tx.rollback().await.expect("rollback");
 
     let row = client
-        .get("SELECT name FROM t WHERE name = 'b';")
+        .get(
+            "SELECT name FROM t WHERE name = ?;",
+            &[ProxyValue::from("b")],
+        )
         .await
         .expect("get after rollback");
     assert!(row.is_none(), "rolled-back insert should not be visible");
 
     let rows = client
-        .select("SELECT name FROM t;")
+        .select("SELECT name FROM t;", &[])
         .await
         .expect("select all");
     assert_eq!(rows.len(), 1);

@@ -6,19 +6,19 @@ use axum::routing::get;
 use futures::{future, prelude::*};
 use proxydb::{DatabaseProxy, ProxyServer};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tarpc::serde_transport;
 use tarpc::server::{self, Channel};
 use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
-use tarpc::serde_transport;
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{
     self,
     pki_types::{CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
 };
-use tokio_rustls::TlsAcceptor;
 use tokio_serde::formats::Bincode;
 
 // ---------------------------------------------------------

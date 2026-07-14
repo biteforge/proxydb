@@ -1,15 +1,15 @@
 use anyhow::Context as _;
 use proxydb::client::ProxyClient;
-use proxydb::DatabaseProxyClient;
+use proxydb::{DatabaseProxyClient, ProxyValue};
 use std::sync::Arc;
 use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
 use tarpc::{client, serde_transport};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{
     self,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
 };
-use tokio_rustls::TlsConnector;
 use tokio_serde::formats::Bincode;
 
 // ---------------------------------------------------------
@@ -52,9 +52,7 @@ fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
 // Reads PROXYDB_TLS_CLIENT_CERT / _CLIENT_KEY / _SERVER_CA / _SERVER_NAME —
 // the same env vars sample/client/client.rs uses — and opens an mTLS
 // connection to the proxy, returning a ready-to-use raw client.
-async fn connect_tls(
-    server_addr: (std::net::IpAddr, u16),
-) -> anyhow::Result<DatabaseProxyClient> {
+async fn connect_tls(server_addr: (std::net::IpAddr, u16)) -> anyhow::Result<DatabaseProxyClient> {
     let client_cert_path =
         std::env::var("PROXYDB_TLS_CLIENT_CERT").context("PROXYDB_TLS_CLIENT_CERT must be set")?;
     let client_key_path =
@@ -114,18 +112,28 @@ async fn main() -> anyhow::Result<()> {
     client
         .execute(
             "CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, name TEXT UNIQUE, balance INTEGER NOT NULL);",
+            &[],
         )
         .await
         .context("create table")?;
 
+    // Bound parameters (new in this example): `?` placeholders + a
+    // `&[ProxyValue]` slice, instead of interpolating the value into the SQL
+    // string — the same pattern `books-core`'s `DbExecutor` uses.
     if client
-        .get("SELECT id FROM accounts WHERE name = 'alice';")
+        .get(
+            "SELECT id FROM accounts WHERE name = ?;",
+            &[ProxyValue::from("alice")],
+        )
         .await
         .context("check seed row")?
         .is_none()
     {
         client
-            .execute("INSERT INTO accounts (name, balance) VALUES ('alice', 100);")
+            .execute(
+                "INSERT INTO accounts (name, balance) VALUES (?, ?);",
+                &[ProxyValue::from("alice"), ProxyValue::from(100i64)],
+            )
             .await
             .context("seed alice")?;
         println!("🌱 seeded alice with balance = 100");
@@ -139,18 +147,22 @@ async fn main() -> anyhow::Result<()> {
     let tx = client.begin().await.context("begin transaction")?;
 
     let balance: i64 = tx
-        .get("SELECT balance FROM accounts WHERE name = 'alice';")
+        .get(
+            "SELECT balance FROM accounts WHERE name = ?;",
+            &[ProxyValue::from("alice")],
+        )
         .await
         .context("read balance inside transaction")?
-        .and_then(|row| row.get("balance").map(str::to_string))
-        .context("alice row missing")?
-        .parse()
-        .context("balance is not an integer")?;
+        .and_then(|row| row.get("balance").and_then(ProxyValue::as_i64))
+        .context("alice row missing")?;
     println!("  read balance = {balance} (this read happened inside the open transaction)");
 
     if balance >= 10 {
         let result = tx
-            .execute("UPDATE accounts SET balance = balance - 10 WHERE name = 'alice';")
+            .execute(
+                "UPDATE accounts SET balance = balance - 10 WHERE name = ?;",
+                &[ProxyValue::from("alice")],
+            )
             .await
             .context("debit alice")?;
         println!(
@@ -164,11 +176,14 @@ async fn main() -> anyhow::Result<()> {
     tx.commit().await.context("commit transaction")?;
     println!("✅ committed");
 
-    let after_commit = client
-        .get("SELECT balance FROM accounts WHERE name = 'alice';")
+    let after_commit: i64 = client
+        .get(
+            "SELECT balance FROM accounts WHERE name = ?;",
+            &[ProxyValue::from("alice")],
+        )
         .await
         .context("read balance after commit")?
-        .and_then(|row| row.get("balance").map(str::to_string))
+        .and_then(|row| row.get("balance").and_then(ProxyValue::as_i64))
         .context("alice row missing after commit")?;
     println!("  balance after commit = {after_commit}");
 
@@ -179,12 +194,18 @@ async fn main() -> anyhow::Result<()> {
     println!("--------------------------------------------------");
 
     let tx = client.begin().await.context("begin transaction")?;
-    tx.execute("INSERT INTO accounts (name, balance) VALUES ('temp_should_not_persist', 0);")
-        .await
-        .context("insert inside transaction")?;
+    tx.execute(
+        "INSERT INTO accounts (name, balance) VALUES (?, 0);",
+        &[ProxyValue::from("temp_should_not_persist")],
+    )
+    .await
+    .context("insert inside transaction")?;
 
     let seen_inside = tx
-        .get("SELECT name FROM accounts WHERE name = 'temp_should_not_persist';")
+        .get(
+            "SELECT name FROM accounts WHERE name = ?;",
+            &[ProxyValue::from("temp_should_not_persist")],
+        )
         .await
         .context("read inside transaction")?;
     println!(
@@ -196,7 +217,10 @@ async fn main() -> anyhow::Result<()> {
     println!("✅ rolled back");
 
     let seen_after = client
-        .get("SELECT name FROM accounts WHERE name = 'temp_should_not_persist';")
+        .get(
+            "SELECT name FROM accounts WHERE name = ?;",
+            &[ProxyValue::from("temp_should_not_persist")],
+        )
         .await
         .context("read after rollback")?;
     println!("  visible after rollback: {}", seen_after.is_some());

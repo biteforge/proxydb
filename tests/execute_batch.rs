@@ -1,7 +1,7 @@
 mod common;
 
 use common::spawn_test_server;
-use proxydb::ERR_SQL;
+use proxydb::{ERR_SQL, ProxyValue};
 use tarpc::context;
 
 async fn create_table(client: &proxydb::DatabaseProxyClient, tenant: &str) {
@@ -10,6 +10,7 @@ async fn create_table(client: &proxydb::DatabaseProxyClient, tenant: &str) {
             context::current(),
             tenant.to_string(),
             "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
@@ -22,11 +23,12 @@ async fn row_count(client: &proxydb::DatabaseProxyClient, tenant: &str) -> i64 {
             context::current(),
             tenant.to_string(),
             "SELECT COUNT(*) FROM t;".to_string(),
+            vec![],
         )
         .await
         .expect("rpc call")
         .expect("select count");
-    result.rows[0][0].parse().expect("count is an integer")
+    result.rows[0][0].as_i64().expect("count is an integer")
 }
 
 #[tokio::test]
@@ -39,8 +41,36 @@ async fn commits_all_statements_atomically() {
             context::current(),
             "tenant".to_string(),
             vec![
-                "INSERT INTO t (name) VALUES ('a');".to_string(),
-                "INSERT INTO t (name) VALUES ('b');".to_string(),
+                ("INSERT INTO t (name) VALUES ('a');".to_string(), vec![]),
+                ("INSERT INTO t (name) VALUES ('b');".to_string(), vec![]),
+            ],
+        )
+        .await
+        .expect("rpc call")
+        .expect("batch should succeed");
+
+    assert_eq!(batch.results.len(), 2);
+    assert_eq!(row_count(&client, "tenant").await, 2);
+}
+
+#[tokio::test]
+async fn commits_bound_parameters_atomically() {
+    let (client, _data_dir) = spawn_test_server().await;
+    create_table(&client, "tenant").await;
+
+    let batch = client
+        .execute_batch(
+            context::current(),
+            "tenant".to_string(),
+            vec![
+                (
+                    "INSERT INTO t (name) VALUES (?);".to_string(),
+                    vec![ProxyValue::Text("a".to_string())],
+                ),
+                (
+                    "INSERT INTO t (name) VALUES (?);".to_string(),
+                    vec![ProxyValue::Text("b".to_string())],
+                ),
             ],
         )
         .await
@@ -61,8 +91,11 @@ async fn rolls_back_whole_batch_on_failure() {
             context::current(),
             "tenant".to_string(),
             vec![
-                "INSERT INTO t (name) VALUES ('should-be-rolled-back');".to_string(),
-                "INSERT INTO not_a_table VALUES (1);".to_string(),
+                (
+                    "INSERT INTO t (name) VALUES ('should-be-rolled-back');".to_string(),
+                    vec![],
+                ),
+                ("INSERT INTO not_a_table VALUES (1);".to_string(), vec![]),
             ],
         )
         .await
@@ -103,7 +136,7 @@ async fn rejects_invalid_tenant_id() {
         .execute_batch(
             context::current(),
             "../evil".to_string(),
-            vec!["SELECT 1;".to_string()],
+            vec![("SELECT 1;".to_string(), vec![])],
         )
         .await
         .expect("rpc call")

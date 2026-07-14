@@ -3,11 +3,12 @@
 // ---------------------------------------------------------
 // Wraps the raw tarpc-generated `DatabaseProxyClient` with query/get/select/
 // execute plus begin/commit/rollback, mirroring sqlx's Pool/Transaction
-// split. This only wraps the existing stringly-typed ResultSet/ExecuteResult
-// wire types — there's no generic FromRow/typed deserialization here (that's
-// sqlx's derive-macro territory, intentionally out of scope).
+// split. Every operation takes a `params: &[ProxyValue]` bind-parameter
+// slice (empty for a param-free statement) — no generic FromRow/typed
+// deserialization beyond `ProxyValue` itself (that's sqlx's derive-macro
+// territory, intentionally out of scope).
 
-use crate::{DatabaseProxyClient, ExecuteResult, ResultSet};
+use crate::{DatabaseProxyClient, ExecuteResult, ProxyValue, ResultSet};
 use std::sync::Arc;
 use tarpc::context;
 
@@ -17,20 +18,19 @@ use tarpc::context;
 #[derive(Debug, Clone)]
 pub struct Row {
     columns: Arc<[String]>,
-    values: Vec<String>,
+    values: Vec<ProxyValue>,
 }
 
 impl Row {
-    pub fn get(&self, column: &str) -> Option<&str> {
+    pub fn get(&self, column: &str) -> Option<&ProxyValue> {
         self.columns
             .iter()
             .position(|c| c == column)
             .and_then(|i| self.values.get(i))
-            .map(String::as_str)
     }
 
-    pub fn column(&self, index: usize) -> Option<&str> {
-        self.values.get(index).map(String::as_str)
+    pub fn column(&self, index: usize) -> Option<&ProxyValue> {
+        self.values.get(index)
     }
 
     pub fn columns(&self) -> &[String] {
@@ -70,28 +70,38 @@ impl ProxyClient {
     }
 
     /// Raw query, returning every column and row as-is.
-    pub async fn query(&self, sql: &str) -> anyhow::Result<ResultSet> {
+    pub async fn query(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<ResultSet> {
         self.inner
-            .execute_query(context::current(), self.tenant_id.clone(), sql.to_string())
+            .execute_query(
+                context::current(),
+                self.tenant_id.clone(),
+                sql.to_string(),
+                params.to_vec(),
+            )
             .await?
             .map_err(anyhow::Error::msg)
     }
 
     /// All rows, wrapped for column-name access.
-    pub async fn select(&self, sql: &str) -> anyhow::Result<Vec<Row>> {
-        Ok(rows_from_result_set(self.query(sql).await?))
+    pub async fn select(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<Vec<Row>> {
+        Ok(rows_from_result_set(self.query(sql, params).await?))
     }
 
     /// The first row, or `None` if the query returned no rows.
-    pub async fn get(&self, sql: &str) -> anyhow::Result<Option<Row>> {
-        Ok(self.select(sql).await?.into_iter().next())
+    pub async fn get(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<Option<Row>> {
+        Ok(self.select(sql, params).await?.into_iter().next())
     }
 
     /// A mutating statement (INSERT/UPDATE/DELETE), autocommit. Returns
     /// affected-row metadata instead of rows.
-    pub async fn execute(&self, sql: &str) -> anyhow::Result<ExecuteResult> {
+    pub async fn execute(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<ExecuteResult> {
         self.inner
-            .execute(context::current(), self.tenant_id.clone(), sql.to_string())
+            .execute(
+                context::current(),
+                self.tenant_id.clone(),
+                sql.to_string(),
+                params.to_vec(),
+            )
             .await?
             .map_err(anyhow::Error::msg)
     }
@@ -127,24 +137,34 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub async fn query(&self, sql: &str) -> anyhow::Result<ResultSet> {
+    pub async fn query(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<ResultSet> {
         self.inner
-            .tx_query(context::current(), self.tx_id.clone(), sql.to_string())
+            .tx_query(
+                context::current(),
+                self.tx_id.clone(),
+                sql.to_string(),
+                params.to_vec(),
+            )
             .await?
             .map_err(anyhow::Error::msg)
     }
 
-    pub async fn select(&self, sql: &str) -> anyhow::Result<Vec<Row>> {
-        Ok(rows_from_result_set(self.query(sql).await?))
+    pub async fn select(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<Vec<Row>> {
+        Ok(rows_from_result_set(self.query(sql, params).await?))
     }
 
-    pub async fn get(&self, sql: &str) -> anyhow::Result<Option<Row>> {
-        Ok(self.select(sql).await?.into_iter().next())
+    pub async fn get(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<Option<Row>> {
+        Ok(self.select(sql, params).await?.into_iter().next())
     }
 
-    pub async fn execute(&self, sql: &str) -> anyhow::Result<ExecuteResult> {
+    pub async fn execute(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<ExecuteResult> {
         self.inner
-            .tx_execute(context::current(), self.tx_id.clone(), sql.to_string())
+            .tx_execute(
+                context::current(),
+                self.tx_id.clone(),
+                sql.to_string(),
+                params.to_vec(),
+            )
             .await?
             .map_err(anyhow::Error::msg)
     }
@@ -197,8 +217,11 @@ mod tests {
         ResultSet {
             columns: vec!["id".to_string(), "name".to_string()],
             rows: vec![
-                vec!["1".to_string(), "alice".to_string()],
-                vec!["2".to_string(), "bob".to_string()],
+                vec![
+                    ProxyValue::Integer(1),
+                    ProxyValue::Text("alice".to_string()),
+                ],
+                vec![ProxyValue::Integer(2), ProxyValue::Text("bob".to_string())],
             ],
         }
     }
@@ -207,10 +230,16 @@ mod tests {
     fn rows_from_result_set_maps_columns_and_values() {
         let rows = rows_from_result_set(sample_result_set());
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].get("id"), Some("1"));
-        assert_eq!(rows[0].get("name"), Some("alice"));
-        assert_eq!(rows[1].get("id"), Some("2"));
-        assert_eq!(rows[1].get("name"), Some("bob"));
+        assert_eq!(rows[0].get("id"), Some(&ProxyValue::Integer(1)));
+        assert_eq!(
+            rows[0].get("name"),
+            Some(&ProxyValue::Text("alice".to_string()))
+        );
+        assert_eq!(rows[1].get("id"), Some(&ProxyValue::Integer(2)));
+        assert_eq!(
+            rows[1].get("name"),
+            Some(&ProxyValue::Text("bob".to_string()))
+        );
     }
 
     #[test]
@@ -231,8 +260,11 @@ mod tests {
     #[test]
     fn row_column_returns_value_by_index_and_none_out_of_range() {
         let rows = rows_from_result_set(sample_result_set());
-        assert_eq!(rows[0].column(0), Some("1"));
-        assert_eq!(rows[0].column(1), Some("alice"));
+        assert_eq!(rows[0].column(0), Some(&ProxyValue::Integer(1)));
+        assert_eq!(
+            rows[0].column(1),
+            Some(&ProxyValue::Text("alice".to_string()))
+        );
         assert_eq!(rows[0].column(2), None);
     }
 
@@ -252,5 +284,19 @@ mod tests {
         // column names.
         let rows = rows_from_result_set(sample_result_set());
         assert!(Arc::ptr_eq(&rows[0].columns, &rows[1].columns));
+    }
+
+    #[test]
+    fn null_and_empty_string_are_distinguishable() {
+        // The bug this whole ProxyValue type exists to fix: proxydb used to
+        // stringify every cell, collapsing NULL and "" into the same "".
+        let result = ResultSet {
+            columns: vec!["a".to_string(), "b".to_string()],
+            rows: vec![vec![ProxyValue::Null, ProxyValue::Text(String::new())]],
+        };
+        let rows = rows_from_result_set(result);
+        assert!(rows[0].get("a").unwrap().is_null());
+        assert_eq!(rows[0].get("b"), Some(&ProxyValue::Text(String::new())));
+        assert!(!rows[0].get("b").unwrap().is_null());
     }
 }

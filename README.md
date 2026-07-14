@@ -24,19 +24,30 @@ The server (`src/main.rs`) imports the contract from `src/lib.rs`. The sample cl
 ```rust
 #[tarpc::service]
 pub trait DatabaseProxy {
-    async fn execute_query(tenant_id: String, sql: String) -> Result<ResultSet, String>;
-    async fn execute_batch(tenant_id: String, statements: Vec<String>) -> Result<BatchResult, String>;
-    async fn execute(tenant_id: String, sql: String) -> Result<ExecuteResult, String>;
+    async fn execute_query(tenant_id: String, sql: String, params: Vec<ProxyValue>) -> Result<ResultSet, String>;
+    async fn execute_batch(tenant_id: String, statements: Vec<(String, Vec<ProxyValue>)>) -> Result<BatchResult, String>;
+    async fn execute(tenant_id: String, sql: String, params: Vec<ProxyValue>) -> Result<ExecuteResult, String>;
     async fn begin_transaction(tenant_id: String) -> Result<String, String>; // -> tx_id
-    async fn tx_query(tx_id: String, sql: String) -> Result<ResultSet, String>;
-    async fn tx_execute(tx_id: String, sql: String) -> Result<ExecuteResult, String>;
+    async fn tx_query(tx_id: String, sql: String, params: Vec<ProxyValue>) -> Result<ResultSet, String>;
+    async fn tx_execute(tx_id: String, sql: String, params: Vec<ProxyValue>) -> Result<ExecuteResult, String>;
     async fn commit_transaction(tx_id: String) -> Result<(), String>;
     async fn rollback_transaction(tx_id: String) -> Result<(), String>;
 }
 
+// Shared by bind parameters (in) and result-set cells (out) — mirrors
+// `libsql::Value` 1:1, so NULL, ints, floats, text and blobs all round-trip
+// as their real SQLite type instead of getting stringified.
+pub enum ProxyValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
 pub struct ResultSet {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<ProxyValue>>,
 }
 
 pub struct BatchResult {
@@ -50,38 +61,46 @@ pub struct ExecuteResult {
 ```
 
 - `tenant_id` selects (and lazily creates) the SQLite file at `./data/<tenant_id>.db`. It's validated against an allowlist (ASCII letters, digits, `_`, `-`, 1–128 chars) before it ever touches the filesystem — anything else is rejected with an `"Invalid Tenant ID: ..."` error.
-- `sql` (or each entry in `statements`) is executed against that tenant's connection (WAL mode, cached across calls).
+- `sql` (or each entry in `statements`) is executed against that tenant's connection (WAL mode, cached across calls), with `?`-style positional placeholders bound from the accompanying `params: Vec<ProxyValue>` slice (empty for a param-free statement) — always prefer binding a value over interpolating it into the SQL string.
 - `execute_query` runs a single statement in SQLite's default autocommit mode, returning rows.
 - `execute` is the same as `execute_query` but for mutating statements: it returns `ExecuteResult { rows_affected, last_insert_rowid }` instead of rows.
-- `execute_batch` runs multiple statements atomically in one round-trip: all commit together via `BEGIN IMMEDIATE ... COMMIT`, or none do. If any statement fails, the whole batch is rolled back and the error identifies which statement failed. Use this when every statement is known up front.
+- `execute_batch` runs multiple `(sql, params)` statements atomically in one round-trip: all commit together via `BEGIN IMMEDIATE ... COMMIT`, or none do. If any statement fails, the whole batch is rolled back and the error identifies which statement failed. Use this when every statement is known up front.
 - `begin_transaction`/`tx_query`/`tx_execute`/`commit_transaction`/`rollback_transaction` give an **interactive transaction**: `begin_transaction` opens a transaction on the tenant's connection and returns a `tx_id`, which the caller then passes to as many `tx_query`/`tx_execute` calls as it wants — reading a row and deciding the next statement based on it — before ending the transaction with `commit_transaction` or `rollback_transaction`. Use this instead of `execute_batch` when the statements to run aren't all known up front.
   - **Locking tradeoff**: an open transaction holds the tenant's connection lock server-side for its entire lifetime, so it blocks every other request for that tenant — `execute_query`, `execute_batch`, `execute`, and other `begin_transaction` calls all queue behind it until it ends. Keep transactions short.
   - **Abandoned transactions**: if a caller never calls `commit_transaction`/`rollback_transaction` (crash, forgotten call, dropped connection), the server force-rolls it back after `PROXYDB_TX_TIMEOUT_SECS` of inactivity (default `30`) so it can't wedge a tenant forever. An unknown or already-finished `tx_id` returns `"Transaction Not Found: ..."`.
 - Access to a tenant's connection is serialized (per-tenant `Mutex`), so a batch or transaction can't be interleaved with other concurrent requests for the same tenant — but different tenants are fully independent and never block each other.
-- On success, `ResultSet.columns` holds the column names and `ResultSet.rows` holds one `Vec<String>` per row, with every value already stringified (`NULL` becomes an empty string, blobs become `<blob:Nb>`).
+- On success, `ResultSet.columns` holds the column names and `ResultSet.rows` holds one `Vec<ProxyValue>` per row — real typed values, so `NULL` and an empty string are distinguishable and ints/floats/text/blobs keep their SQLite type across the wire (no more stringify-everything; blobs carry their actual bytes, not a `<blob:Nb>` placeholder).
 - On failure, you get `Err(String)` with a stable prefix: `"DB Build Error: ..."`, `"DB Connect Error: ..."`, `"SQL Error: ..."`, `"Transaction Begin Error: ..."`, `"Transaction Commit Error: ..."`, `"Transaction Rollback Error: ..."`, `"Transaction Not Found: ..."`, `"Invalid Tenant ID: ..."`, or `"Validation Error: ..."` (batch statement-count limit).
 - If you change this trait, update both `src/lib.rs` and `sample/client/client.rs` together — a mismatch between the two compiles fine (they're independent crates from tarpc's point of view) but breaks at runtime since the bincode wire format no longer lines up. New methods must be **appended**, never inserted in the middle: tarpc derives each method's wire discriminant from its position in the trait.
 
 ## Client library
 
-`proxydb::client` wraps the raw `DatabaseProxyClient` with an sqlx-flavored API, bound to one tenant:
+`proxydb::client` wraps the raw `DatabaseProxyClient` with an sqlx-flavored API, bound to one tenant. Every operation takes a `params: &[ProxyValue]` bind-parameter slice (`&[]` for a param-free statement):
 
 ```rust
 let client = proxydb::client::ProxyClient::new(raw_client, "tenant_id");
 
-client.query(sql).await?;   // raw ResultSet
-client.select(sql).await?;  // Vec<Row>
-client.get(sql).await?;     // Option<Row> (first row)
-client.execute(sql).await?; // ExecuteResult (INSERT/UPDATE/DELETE)
+client.query(sql, &[]).await?;   // raw ResultSet
+client.select(sql, &[]).await?;  // Vec<Row>
+client.get(sql, &[]).await?;     // Option<Row> (first row)
+client.execute(
+    "INSERT INTO accounts (name, balance) VALUES (?, ?);",
+    &[ProxyValue::from("alice"), ProxyValue::from(100i64)],
+).await?; // ExecuteResult
 
 let tx = client.begin().await?;
-let row = tx.get("SELECT balance FROM accounts WHERE id = 1;").await?;
+let row = tx.get("SELECT balance FROM accounts WHERE id = ?;", &[ProxyValue::from(1i64)]).await?;
 // ...branch on `row`, then...
-tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1;").await?;
+tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = ?;", &[ProxyValue::from(1i64)]).await?;
 tx.commit().await?; // or tx.rollback().await?
 ```
 
-`Row::get(column)`/`Row::column(index)` read stringified values out of a row by name or position — there's no generic `FromRow`/typed deserialization (that's sqlx's derive-macro territory, out of scope here). `Transaction` mirrors `ProxyClient`'s `query`/`select`/`get`/`execute` methods but runs them inside the open transaction via `tx_query`/`tx_execute`; `commit`/`rollback` consume the `Transaction` by value. See `sample/client/transaction_example.rs` for a full worked example, including the locking tradeoff described above.
+`Row::get(column)`/`Row::column(index)` read a `&ProxyValue` out of a row by name or position (use its `as_i64()`/`as_f64()`/`as_text()`/`as_blob()`/`is_null()` accessors to unwrap the concrete type) — there's no generic `FromRow`/typed deserialization beyond `ProxyValue` itself (that's sqlx's derive-macro territory, out of scope here). `Transaction` mirrors `ProxyClient`'s `query`/`select`/`get`/`execute` methods but runs them inside the open transaction via `tx_query`/`tx_execute`; `commit`/`rollback` consume the `Transaction` by value. See `sample/client/transaction_example.rs` for a full worked example, including the locking tradeoff described above.
+
+## Cargo features
+
+- `server` (**on by default**) — the `ProxyServer` implementation and its dependencies (`libsql`, `dashmap`, `axum`, `uuid`, `metrics`, `metrics-exporter-prometheus`). Needed to build `proxydb-server` (and this repo's own binaries/tests).
+- A client-only consumer (e.g. `books-core`, over a git dependency) should depend on this crate with `default-features = false`: it gets the `DatabaseProxy` trait, the `ProxyValue`/`ResultSet`/`BatchResult`/`ExecuteResult` wire types, the error-prefix constants, `validate_tenant_id`, and the `proxydb::client` ergonomic wrapper — without pulling in the server's dependency tree at all.
 
 ## Security: mTLS is required
 
