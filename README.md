@@ -32,6 +32,7 @@ pub trait DatabaseProxy {
     async fn tx_execute(tx_id: String, sql: String, params: Vec<ProxyValue>) -> Result<ExecuteResult, String>;
     async fn commit_transaction(tx_id: String) -> Result<(), String>;
     async fn rollback_transaction(tx_id: String) -> Result<(), String>;
+    async fn execute_script(tenant_id: String, sql: String) -> Result<(), String>;
 }
 
 // Shared by bind parameters (in) and result-set cells (out) — mirrors
@@ -65,6 +66,7 @@ pub struct ExecuteResult {
 - `execute_query` runs a single statement in SQLite's default autocommit mode, returning rows.
 - `execute` is the same as `execute_query` but for mutating statements: it returns `ExecuteResult { rows_affected, last_insert_rowid }` instead of rows.
 - `execute_batch` runs multiple `(sql, params)` statements atomically in one round-trip: all commit together via `BEGIN IMMEDIATE ... COMMIT`, or none do. If any statement fails, the whole batch is rolled back and the error identifies which statement failed. Use this when every statement is known up front.
+- `execute_script` runs a raw multi-statement SQL blob (e.g. a whole migration file) in one call, letting the server's underlying engine split it itself — unlike `execute_batch`, which takes a pre-split list of individual statements and wraps them in an explicit transaction. `execute_script` isn't itself transactional: whether its statements are atomic depends on any `BEGIN`/`COMMIT` the blob contains.
 - `begin_transaction`/`tx_query`/`tx_execute`/`commit_transaction`/`rollback_transaction` give an **interactive transaction**: `begin_transaction` opens a transaction on the tenant's connection and returns a `tx_id`, which the caller then passes to as many `tx_query`/`tx_execute` calls as it wants — reading a row and deciding the next statement based on it — before ending the transaction with `commit_transaction` or `rollback_transaction`. Use this instead of `execute_batch` when the statements to run aren't all known up front.
   - **Locking tradeoff**: an open transaction holds the tenant's connection lock server-side for its entire lifetime, so it blocks every other request for that tenant — `execute_query`, `execute_batch`, `execute`, and other `begin_transaction` calls all queue behind it until it ends. Keep transactions short.
   - **Abandoned transactions**: if a caller never calls `commit_transaction`/`rollback_transaction` (crash, forgotten call, dropped connection), the server force-rolls it back after `PROXYDB_TX_TIMEOUT_SECS` of inactivity (default `30`) so it can't wedge a tenant forever. An unknown or already-finished `tx_id` returns `"Transaction Not Found: ..."`.
@@ -87,6 +89,7 @@ client.execute(
     "INSERT INTO accounts (name, balance) VALUES (?, ?);",
     &[ProxyValue::from("alice"), ProxyValue::from(100i64)],
 ).await?; // ExecuteResult
+client.execute_script(schema_sql).await?; // whole multi-statement blob, e.g. a migration file
 
 let tx = client.begin().await?;
 let row = tx.get("SELECT balance FROM accounts WHERE id = ?;", &[ProxyValue::from(1i64)]).await?;

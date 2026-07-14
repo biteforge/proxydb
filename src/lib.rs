@@ -205,6 +205,12 @@ pub trait DatabaseProxy {
     ) -> Result<ExecuteResult, String>;
     async fn commit_transaction(tx_id: String) -> Result<(), String>;
     async fn rollback_transaction(tx_id: String) -> Result<(), String>;
+    // Runs a raw multi-statement SQL blob (e.g. a whole migration file) as
+    // one call, letting the underlying engine's own parser split it —
+    // unlike execute_batch, which takes a pre-split list of individual
+    // statements. Not itself wrapped in a transaction: whether the blob's
+    // statements are atomic depends on any BEGIN/COMMIT it contains itself.
+    async fn execute_script(tenant_id: String, sql: String) -> Result<(), String>;
 }
 
 // ---------------------------------------------------------
@@ -850,6 +856,34 @@ mod server {
             .await;
 
             Self::finish_request("rollback_transaction", result, start.elapsed())
+        }
+
+        #[tracing::instrument(skip(self, _ctx, sql), fields(tenant_id = %tenant_id))]
+        async fn execute_script(
+            self,
+            _ctx: context::Context,
+            tenant_id: String,
+            sql: String,
+        ) -> Result<(), String> {
+            let start = Instant::now();
+
+            let result = async {
+                validate_tenant_id(&tenant_id)?;
+
+                let entry = self.tenant_entry(&tenant_id);
+                let mut guard = entry.state.lock().await;
+                let conn = self.get_or_open_connection(&tenant_id, &mut guard).await?;
+
+                conn.execute_batch(&sql)
+                    .await
+                    .map_err(|e| format!("{ERR_SQL}{e}"))?;
+
+                entry.touch();
+                Ok(())
+            }
+            .await;
+
+            Self::finish_request("execute_script", result, start.elapsed())
         }
     }
 

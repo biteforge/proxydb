@@ -85,6 +85,7 @@ pub trait DatabaseProxy {
     ) -> Result<ExecuteResult, String>;
     async fn commit_transaction(tx_id: String) -> Result<(), String>;
     async fn rollback_transaction(tx_id: String) -> Result<(), String>;
+    async fn execute_script(tenant_id: String, sql: String) -> Result<(), String>;
 }
 
 async fn run_query(
@@ -112,6 +113,20 @@ async fn run_batch(
         .collect();
     client
         .execute_batch(context::current(), tenant_id, statements)
+        .await?
+        .map_err(anyhow::Error::msg)
+}
+
+// Runs a raw multi-statement SQL blob as one call (e.g. a whole migration
+// file) — the server's underlying engine splits it, unlike execute_batch,
+// which takes a pre-split list of individual statements.
+async fn run_script(
+    client: &DatabaseProxyClient,
+    tenant_id: String,
+    sql: &str,
+) -> anyhow::Result<()> {
+    client
+        .execute_script(context::current(), tenant_id, sql.to_string())
         .await?
         .map_err(anyhow::Error::msg)
 }
@@ -219,6 +234,18 @@ async fn main() -> anyhow::Result<()> {
         &client,
         tenant.clone(),
         "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, role TEXT);",
+    )
+    .await?;
+
+    // execute_script example: a multi-statement blob (as you'd load from a
+    // migration file) run in one round-trip, letting the server split it —
+    // handy for schema setup where every statement is fixed up front.
+    println!("➤ Sending a multi-statement script (index + seed row)...");
+    run_script(
+        &client,
+        tenant.clone(),
+        "CREATE INDEX IF NOT EXISTS idx_users_role ON users (role); \
+         INSERT INTO users (name, role) VALUES ('Seed', 'Viewer');",
     )
     .await?;
 

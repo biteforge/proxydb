@@ -106,6 +106,18 @@ impl ProxyClient {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Runs a raw multi-statement SQL blob (e.g. a whole migration file) as
+    /// one call, letting the server's underlying engine split it — unlike
+    /// `execute`, which runs exactly one statement. Not itself wrapped in a
+    /// transaction: whether the blob's statements are atomic depends on any
+    /// BEGIN/COMMIT it contains itself.
+    pub async fn execute_script(&self, sql: &str) -> anyhow::Result<()> {
+        self.inner
+            .execute_script(context::current(), self.tenant_id.clone(), sql.to_string())
+            .await?
+            .map_err(anyhow::Error::msg)
+    }
+
     /// Opens an interactive transaction on this tenant. See `Transaction`'s
     /// docs for the locking tradeoff this implies.
     pub async fn begin(&self) -> anyhow::Result<Transaction> {
