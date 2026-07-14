@@ -9,8 +9,16 @@
 // territory, intentionally out of scope).
 
 use crate::{DatabaseProxyClient, ExecuteResult, ProxyValue, ResultSet};
+use anyhow::Context as _;
 use std::sync::Arc;
 use tarpc::context;
+use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
+use tarpc::{client, serde_transport};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_serde::formats::Bincode;
 
 /// A single row from a `query`/`select`/`get` result. Column names are
 /// shared (via `Arc`) across every row from the same call rather than
@@ -50,6 +58,89 @@ fn rows_from_result_set(result: ResultSet) -> Vec<Row> {
             values,
         })
         .collect()
+}
+
+// ---------------------------------------------------------
+// mTLS connection helper
+// ---------------------------------------------------------
+// Shared by proxydb-server's own load-test binaries
+// (sample/client/transaction_example.rs) and external consumers (e.g.
+// books-core's ProxyDbProvider) so the cert-loading/TLS-handshake/framing
+// boilerplate isn't duplicated in every caller — the server requires
+// client-cert auth (see src/main.rs), so this is the one way to open a
+// working connection short of hand-rolling it, which sample/client/client.rs
+// deliberately still does (see its own doc comment: it's meant to be a
+// self-contained reference that doesn't depend on this crate at all).
+
+/// Cert/key material for an mTLS connection to a proxydb-server.
+pub struct TlsConfig {
+    pub client_cert_path: String,
+    pub client_key_path: String,
+    pub server_ca_path: String,
+    pub server_name: String,
+}
+
+fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let data = std::fs::read(path).with_context(|| format!("reading TLS cert file {path}"))?;
+    let certs = rustls_pemfile::certs(&mut data.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("parsing TLS cert file {path}"))?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificates found in {path}");
+    }
+    Ok(certs)
+}
+
+fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
+    let data = std::fs::read(path).with_context(|| format!("reading TLS key file {path}"))?;
+    let mut reader = data.as_slice();
+    loop {
+        match rustls_pemfile::read_one(&mut reader)
+            .with_context(|| format!("parsing TLS key file {path}"))?
+        {
+            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
+            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
+            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
+            None => break,
+            _ => continue,
+        }
+    }
+    anyhow::bail!("no private key found in {path}")
+}
+
+/// Opens an mTLS tarpc connection to a proxydb-server and returns a raw
+/// `DatabaseProxyClient`, ready to wrap in `ProxyClient::new(...)`.
+pub async fn connect_mtls(
+    server_addr: (std::net::IpAddr, u16),
+    config: &TlsConfig,
+) -> anyhow::Result<DatabaseProxyClient> {
+    let mut root_store = rustls::RootCertStore::empty();
+    for root in load_certs(&config.server_ca_path)? {
+        root_store
+            .add(root)
+            .context("adding server CA certificate to trust store")?;
+    }
+
+    let client_certs = load_certs(&config.client_cert_path)?;
+    let client_key = load_private_key(&config.client_key_path)?;
+
+    let tls_config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_client_auth_cert(client_certs, client_key)
+        .context("invalid client TLS certificate/key pair")?;
+
+    let domain =
+        ServerName::try_from(config.server_name.clone()).context("invalid TLS server_name")?;
+    let connector = TlsConnector::from(Arc::new(tls_config));
+
+    let stream = TcpStream::connect(server_addr).await?;
+    let tls_stream = connector.connect(domain, stream).await?;
+
+    let mut codec_builder = LengthDelimitedCodec::builder();
+    codec_builder.max_frame_length(usize::MAX);
+    let transport = serde_transport::new(codec_builder.new_framed(tls_stream), Bincode::default());
+
+    Ok(DatabaseProxyClient::new(client::Config::default(), transport).spawn())
 }
 
 /// Ergonomic wrapper around a raw `DatabaseProxyClient` bound to one tenant.

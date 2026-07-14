@@ -77,9 +77,16 @@ pub struct ExecuteResult {
 
 ## Client library
 
-`proxydb::client` wraps the raw `DatabaseProxyClient` with an sqlx-flavored API, bound to one tenant. Every operation takes a `params: &[ProxyValue]` bind-parameter slice (`&[]` for a param-free statement):
+`proxydb::client` wraps the raw `DatabaseProxyClient` with an sqlx-flavored API, bound to one tenant. Every operation takes a `params: &[ProxyValue]` bind-parameter slice (`&[]` for a param-free statement). `proxydb::client::connect_mtls` opens the mTLS connection itself (cert loading, handshake, framing) so callers don't have to hand-roll it — see `sample/client/transaction_example.rs` for a full example:
 
 ```rust
+let tls_config = proxydb::client::TlsConfig {
+    client_cert_path: "...".into(),
+    client_key_path: "...".into(),
+    server_ca_path: "...".into(),
+    server_name: "localhost".into(),
+};
+let raw_client = proxydb::client::connect_mtls(server_addr, &tls_config).await?;
 let client = proxydb::client::ProxyClient::new(raw_client, "tenant_id");
 
 client.query(sql, &[]).await?;   // raw ResultSet
