@@ -174,17 +174,21 @@ Build the image:
 podman build -t proxydb-server -f Dockerfile .
 ```
 
-Run the container, mounting both the data directory and your TLS cert material:
+Create a named volume once, then run the container against it, mounting your TLS cert material from the host:
 
 ```bash
+podman volume create proxydb-data
+
 podman run --rm -p 8000:8000 -p 9090:9090 \
-  -v "$PWD/data:/app/data" \
+  -v proxydb-data:/app/data \
   -v "$PWD/certs:/app/certs:ro" \
   -e PROXYDB_TLS_CERT=/app/certs/server.crt \
   -e PROXYDB_TLS_KEY=/app/certs/server.key \
   -e PROXYDB_TLS_CLIENT_CA=/app/certs/ca.crt \
   proxydb-server
 ```
+
+A named volume is preferred over a `$PWD/data` bind mount: the container runs as an unprivileged `app` user (uid 999, set in the [Dockerfile](Dockerfile)), and Podman initializes a fresh named volume with that same ownership on first use. A host bind mount instead keeps the host user's ownership, which the container's `app` user can't write to unless you `chown -R 999:999 data` yourself.
 
 ### Run with podman-compose
 

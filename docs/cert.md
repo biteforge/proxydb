@@ -105,15 +105,19 @@ certs/
 Run the server with these environment variables:
 
 ```bash
+podman volume create proxydb-volume
+
 podman run --rm -d \
   -p 8000:8000 -p 9090:9090 \
-  -v "$PWD/data:/app/data" \
+  -v proxydb-volume:/app/data \
   -v "$PWD/certs:/app/certs:ro" \
   -e PROXYDB_TLS_CERT=/app/certs/server.crt \
   -e PROXYDB_TLS_KEY=/app/certs/server.key \
   -e PROXYDB_TLS_CLIENT_CA=/app/certs/ca.crt \
   localhost/proxydb-server:latest
 ```
+
+Use a named volume rather than a `$PWD/data` bind mount — the container runs as an unprivileged uid-999 `app` user, and Podman gives a fresh named volume that same ownership automatically, avoiding the `attempt to write a readonly database` error a host-owned bind mount would cause.
 
 ## Client Usage
 
