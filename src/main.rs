@@ -233,7 +233,7 @@ async fn main() -> anyhow::Result<()> {
 
     std::fs::create_dir_all("./data")?;
 
-    let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8000);
+    let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8443);
     let tcp_listener = TcpListener::bind(server_addr).await?;
     let tls_acceptor = build_tls_acceptor()?;
 
