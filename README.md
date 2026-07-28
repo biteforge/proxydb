@@ -190,6 +190,8 @@ podman run --rm -p 8000:8000 -p 9090:9090 \
 
 A named volume is preferred over a `$PWD/data` bind mount: the container runs as an unprivileged `app` user (uid 999, set in the [Dockerfile](Dockerfile)), and Podman initializes a fresh named volume with that same ownership on first use. A host bind mount instead keeps the host user's ownership, which the container's `app` user can't write to unless you `chown -R 999:999 data` yourself.
 
+`worksh-io/works-server`'s `docker-compose.yml` deliberately takes the bind-mount tradeoff anyway (mounting this repo's own `./data`), trading that ownership caveat for being able to inspect/copy tenant `.db` files straight from the host during local dev. If `proxydb-server` fails to start from that compose file with permission-denied writes under `/app/data`, run `chown -R 999:999 data` here once.
+
 ### Run with podman-compose
 
 ```bash
