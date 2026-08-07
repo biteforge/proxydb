@@ -478,6 +478,12 @@ mod server {
             Self::apply_pragma(&new_conn, tenant_id, "PRAGMA cache_size = -20000;").await;
             // 5. BUSY TIMEOUT: Allow 5000ms queueing for massive bursts instead of crashing.
             Self::apply_pragma(&new_conn, tenant_id, "PRAGMA busy_timeout = 5000;").await;
+            // 6. FOREIGN KEYS: off by default in SQLite, and per-connection —
+            //    setting it once at open is the only place it can be set, since
+            //    every caller shares this cached connection. Without it a
+            //    declared FOREIGN KEY is inert and orphaned rows are accepted
+            //    silently. (T0.1; works-core and works-desktop already do this.)
+            Self::apply_pragma(&new_conn, tenant_id, "PRAGMA foreign_keys = ON;").await;
 
             *state = TenantState::Ready(new_conn.clone());
             Ok(new_conn)
