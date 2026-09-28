@@ -4,13 +4,13 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use futures::{future, prelude::*};
-use proxydb::{DatabaseProxy, ProxyServer};
+use proxydb::ProxyServer;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tarpc::serde_transport;
-use tarpc::server::{self, Channel};
+use tarpc::server;
 use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -317,15 +317,9 @@ async fn main() -> anyhow::Result<()> {
     })
     // Bound active channel handlers to avoid overload during bursts.
     .for_each_concurrent(500, |channel| {
-        let server = server_state.clone();
-        async move {
-            channel
-                .execute(server.serve())
-                .for_each(|request| async move {
-                    request.await;
-                })
-                .await;
-        }
+        // Concurrently within the connection, not one request at a time —
+        // see serve_connection for the deadlock the sequential form caused.
+        proxydb::serve_connection(channel, server_state.clone())
     })
     .await;
 

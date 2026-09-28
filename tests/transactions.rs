@@ -439,3 +439,52 @@ async fn proxy_client_ergonomic_wrapper_commit_and_rollback() {
         .expect("select all");
     assert_eq!(rows.len(), 1);
 }
+
+/// One client connection carries many callers (works-server multiplexes every
+/// HTTP request over one channel). A caller that queries a tenant while another
+/// caller on the *same connection* holds a transaction on it must wait for that
+/// transaction — and must not stop the transaction's own statements from
+/// running. Served one request at a time, the query blocked the channel, the
+/// transaction's next statement queued behind it, and both stalled until the
+/// idle-transaction sweep rolled the transaction back.
+#[tokio::test]
+async fn a_query_waiting_on_a_transaction_does_not_block_that_transaction() {
+    let (client, _data_dir) = spawn_test_server().await;
+    create_table(&client, "tenant").await;
+
+    let tx_id = client
+        .begin_transaction(context::current(), "tenant".to_string())
+        .await
+        .expect("rpc call")
+        .expect("begin transaction");
+    client
+        .tx_execute(context::current(), tx_id.clone(), "INSERT INTO t (name) VALUES ('a');".to_string(), vec![])
+        .await
+        .expect("rpc call")
+        .expect("insert in tx");
+
+    // Another caller, same connection, same tenant: it has to wait for the lock.
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { row_count(&client, "tenant").await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "the query must wait for the open transaction");
+
+    // The transaction carries on and commits promptly despite the waiting query.
+    let finish = async {
+        client
+            .tx_execute(context::current(), tx_id.clone(), "INSERT INTO t (name) VALUES ('b');".to_string(), vec![])
+            .await
+            .expect("rpc call")
+            .expect("second insert in tx");
+        client.commit_transaction(context::current(), tx_id.clone()).await.expect("rpc call").expect("commit");
+    };
+    tokio::time::timeout(Duration::from_secs(3), finish)
+        .await
+        .expect("the transaction was blocked behind a query waiting on it");
+
+    // Then the waiting query runs, and sees the committed rows.
+    let seen = tokio::time::timeout(Duration::from_secs(3), waiting).await.expect("the query finished").expect("task");
+    assert_eq!(seen, 2);
+}

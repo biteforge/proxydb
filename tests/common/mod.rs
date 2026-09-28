@@ -23,14 +23,11 @@ pub async fn spawn_test_server_with_handle() -> (DatabaseProxyClient, ProxyServe
 
     let (client_transport, server_transport) = tarpc::transport::channel::unbounded();
 
+    // The same serving path the real server uses, so the tests see what
+    // production does (they used to spawn every request here, which hid the
+    // one-request-at-a-time deadlock the server binary had).
     let channel = server::BaseChannel::with_defaults(server_transport);
-    tokio::spawn(
-        channel
-            .execute(proxy.clone().serve())
-            .for_each(|response| async move {
-                tokio::spawn(response);
-            }),
-    );
+    tokio::spawn(proxydb::serve_connection(channel, proxy.clone()));
 
     let client = DatabaseProxyClient::new(client::Config::default(), client_transport).spawn();
     (client, proxy, data_dir)

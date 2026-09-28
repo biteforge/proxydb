@@ -950,10 +950,44 @@ mod server {
             }
         }
     }
+
+    // ---------------------------------------------------------
+    // 7. Serving one client connection
+    // ---------------------------------------------------------
+    /// Serve every request arriving on one client connection **concurrently**.
+    ///
+    /// One connection carries many callers: works-server multiplexes all its
+    /// HTTP requests (and works-consumer all its workers) over a single
+    /// channel. Served one after another, the channel deadlocked whenever a
+    /// caller held an interactive transaction on a tenant while another caller
+    /// on the same connection queried that tenant: the second request blocked
+    /// on the tenant lock the transaction holds, and the transaction's own next
+    /// `tx_query`/`tx_execute` queued behind it on the same channel, so neither
+    /// moved until the idle-transaction sweep rolled the transaction back — a
+    /// ~30 s freeze that failed both requests. Concurrently, the waiting
+    /// request simply waits for the lock while the transaction's own calls
+    /// (which never take the tenant lock) run to commit.
+    ///
+    /// Awaiting the returned future drains the channel: it resolves once the
+    /// client disconnects and every in-flight request has finished, which is
+    /// what graceful shutdown relies on.
+    pub async fn serve_connection<T>(
+        channel: tarpc::server::BaseChannel<DatabaseProxyRequest, DatabaseProxyResponse, T>,
+        server: ProxyServer,
+    ) where
+        T: tarpc::Transport<tarpc::Response<DatabaseProxyResponse>, tarpc::ClientMessage<DatabaseProxyRequest>> + Send + 'static,
+    {
+        use futures::StreamExt;
+        use tarpc::server::Channel as _;
+        channel
+            .execute(server.serve())
+            .for_each_concurrent(None, |request| request)
+            .await;
+    }
 } // mod server
 
 #[cfg(feature = "server")]
-pub use server::ProxyServer;
+pub use server::{serve_connection, ProxyServer};
 
 #[cfg(test)]
 mod tests {
