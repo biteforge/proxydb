@@ -1,0 +1,613 @@
+# ProxyDB: PostgreSQL engine, multi-tenant, read/write split
+
+## Context
+
+Today proxydb has one engine: libsql, one file per tenant at `./data/<tenant>.db`.
+Each tenant has a single cached `Connection` behind `Arc<Mutex<TenantState>>`.
+`get_or_open_connection` creates the file on first use, so any valid tenant id
+becomes a tenant.
+
+That design has hit three limits:
+
+- **One writer per tenant.** Every statement for a tenant serializes on its
+  one connection.
+- **No replicas.** There is nothing to send reads to, and no high
+  availability beyond the host's disk.
+- **No managed operations.** Backup, point-in-time recovery and failover are
+  file copies.
+
+This plan adds a **PostgreSQL engine** next to the SQLite one. It covers:
+
+- a tenant isolation model;
+- **separate write and read pools**, with writes on the primary and reads on
+  replicas, and reads that still see the tenant's own recent writes;
+- a path for moving existing tenants across one at a time.
+
+The tarpc contract (`DatabaseProxy`) stays wire-compatible. works-server and
+works-consumer keep their `ProxyDbProvider`.
+
+### Constraints that shape everything below
+
+1. **works-desktop never moves off SQLite.** works-core is one crate, and it
+   runs on Turso on the desktop and on proxydb on the server. So works-core has
+   to speak **both dialects permanently**. We cannot port the SQL once and drop
+   SQLite.
+2. **The SQL is SQLite-flavoured and large.** Measured in works-core
+   (`src` / `migrations`):
+
+   | Construct | src | migrations | Postgres equivalent |
+   |---|---|---|---|
+   | `?` placeholders | ~3,170 call sites | — | `$1..$n` |
+   | `current_timestamp` | 592 | 342 | `now()`, but its **text form differs** (see §6) |
+   | `date(` / `datetime(` | 161 / 108 | | `to_char(... )`, interval arithmetic |
+   | `strftime` | 88 | 0 | `to_char` |
+   | `julianday` | 12 | 2 | `extract(epoch …)/86400` |
+   | `INSERT OR IGNORE` | 22 | 122 | `ON CONFLICT DO NOTHING` (valid in SQLite ≥ 3.24 too) |
+   | `INSERT OR REPLACE` | 14 | | `ON CONFLICT (…) DO UPDATE` |
+   | `ON CONFLICT` | 21 | | same |
+   | `CAST` | 231 | | mostly fine; integer↔text casts behave differently |
+   | `LIKE` | 28 | 20 | `LIKE` is case-*sensitive* in PG; `ILIKE` where needed |
+   | `sqlite_master` | 8 | | `information_schema` / `pg_catalog` |
+   | `rowid` | 7 | | no such column |
+   | `CREATE TRIGGER … RAISE(` | 2 | 14 | PL/pgSQL trigger functions |
+   | `CREATE VIEW` | | 14 (9 files) | port by hand |
+   | `PRAGMA`, `BEGIN IMMEDIATE` | 3 | | gone; replaced by §7 |
+   | `last_insert_rowid` read | 0 | | not needed |
+   | `RETURNING`, `GROUP_CONCAT`, `json_*` | 0 | 0 | — |
+
+   There are 195 migration files. The schema has about 144 tables and 14 views.
+3. **works-core relies on a single writer.** `transactions::generate_sequenced_no`
+   numbers documents with a `COUNT(*)` inside the transaction. It is "safe
+   under BEGIN IMMEDIATE's single-writer lock" (`src/service/transactions.rs:468`).
+   The ledger hash chain (`post_seq`, `entry_hash`) also assumes that postings
+   are serial. Under Postgres `READ COMMITTED`, two transactions can read the
+   same count. §7 keeps those semantics.
+4. **The ledger hash covers text.** `entry_hash` is a sha256 over the header
+   and lines as they are stored. If a timestamp's stored text changes shape,
+   every chain breaks when it is migrated. So Postgres stores timestamps as
+   **`TEXT` in SQLite's format**, not as `timestamptz` (§6).
+
+---
+
+## 1. Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| Tenant isolation | **One schema per tenant** (`t_<tenant>`) in a shared database, with `search_path` set per connection checkout | See §2. No query changes, one pool per cluster, and isolation is enforced by Postgres |
+| Driver / pool | `tokio-postgres` + `deadpool-postgres`, with `tokio-postgres-rustls` | Direct control over prepare/bind and type inference, `simple_query` for scripts, and the same rustls stack proxydb already uses. `sqlx`'s compile-time macros are no use for SQL that comes over the wire |
+| Read/write split | **The RPC method decides**, and an **LSN fence per tenant** keeps reads consistent with the tenant's own writes | §4. No SQL parsing needed for correctness |
+| Dialect | **works-core moves to portable SQL** plus a small `Dialect` helper. **proxydb has a translator only as a bridge** while that happens | §5. Desktop keeps SQLite forever, so the portable form is the end state |
+| Migrations | A separate **`migrations/pg/` set**, starting with a baseline at schema version 195 | §6. Replaying 195 SQLite files on Postgres would mean porting history nobody runs again |
+| Engines in one proxydb | **Both engines at once, chosen per tenant** by a registry | Tenants can move one at a time and roll back one at a time |
+| Tenant creation | **Only explicit provisioning.** An unknown tenant is `ERR_INVALID_TENANT` | Auto-creating tenants is acceptable for files. For schemas it is a hole that lets anyone allocate them |
+
+---
+
+## 2. Tenant isolation model
+
+| | Schema per tenant (**chosen**) | Database per tenant | Shared tables + `tenant_id` + RLS |
+|---|---|---|---|
+| works-core changes | none (`search_path`) | none | every table gets `tenant_id`, plus every query, index, unique key and view. Thousands of edits |
+| Isolation | strong: `GRANT`s per schema, and no cross-tenant query is possible without a qualified name | strongest | only as good as the RLS policy and `SET app.tenant` on every checkout |
+| Connection pooling | **one pool per cluster**, shared by all tenants | **one pool per tenant**, so connections grow as tenants × pool size, which needs PgBouncer and still breaks at a few hundred tenants | one pool |
+| Replicas | physical replication covers every schema | the same, but a replica pool per database | the same |
+| Scale ceiling | roughly 1–5k schemas × 144 tables per database (the catalog gets big and `pg_dump` slows). Past that, **shard tenants across clusters** using the registry's `cluster` column | high, but the pool problem above applies | very high |
+| Per-tenant restore | `pg_dump -n t_x` / restore one schema; PITR means restoring the cluster to the side and copying the schema back | `pg_dump` one database | per-tenant restore is hard |
+| Migrations | run per schema (the same as today, per file) | per database | run once, but each one locks a shared table |
+
+Schema per tenant is the only option that needs no change to works-core's
+queries and still pools connections. The registry's `cluster` column is the
+escape hatch at the scale ceiling. Moving a tenant between clusters works the
+same way as moving it from SQLite to Postgres (§8).
+
+**Control plane.** A `proxydb` schema in each cluster holds:
+
+```sql
+CREATE TABLE proxydb.tenants (
+  tenant_id   text PRIMARY KEY,           -- validate_tenant_id allowlist
+  schema_name text NOT NULL UNIQUE,       -- 't_' || tenant_id, '-' -> '_'
+  backend     text NOT NULL,              -- 'sqlite' | 'postgres'
+  cluster     text NOT NULL DEFAULT 'default',
+  state       text NOT NULL,              -- 'active' | 'migrating' | 'suspended'
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+```
+
+The registry is authoritative for the `postgres` backend. While both engines
+run, a missing row means "SQLite file, the behaviour today", so existing
+tenants keep working on day one. `works-main-db` (`main_db::MAIN_DB_TENANT_ID`,
+the control-plane tenant) is a tenant like any other and gets a schema.
+
+**Roles.** proxydb connects as an owner role per cluster. Tenant schemas are
+created `AUTHORIZATION` to that role, and `PUBLIC` gets no `USAGE`.
+Per-tenant roles (`SET ROLE`) can come later, as defence in depth. They are not
+needed for correctness, because `search_path` is set by proxydb and never
+taken from the caller.
+
+---
+
+## 3. The engine seam inside proxydb
+
+`src/lib.rs` (1,021 lines) mixes the RPC contract, the libsql engine and the
+session bookkeeping. Split it:
+
+```
+src/
+  lib.rs            RPC trait, ProxyValue/ResultSet/ExecuteResult, error prefixes, validate_tenant_id
+  server/mod.rs     ProxyServer: routing, tx_sessions, eviction, metrics, finish_request
+  engine/mod.rs     trait Engine + trait EngineTx
+  engine/sqlite.rs  today's libsql code, moved without changing behaviour
+  engine/postgres.rs
+  engine/translate.rs  the bridge translator (§5), postgres only
+  registry.rs       tenant -> (backend, cluster, schema, state), cached with a TTL
+```
+
+```rust
+#[async_trait]
+pub trait Engine: Send + Sync {
+    async fn query(&self, t: &TenantRef, sql: &str, p: &[ProxyValue], route: Route) -> Result<ResultSet, String>;
+    async fn execute(&self, t: &TenantRef, sql: &str, p: &[ProxyValue]) -> Result<ExecuteResult, String>;
+    async fn batch(&self, t: &TenantRef, stmts: Vec<(String, Vec<ProxyValue>)>) -> Result<BatchResult, String>;
+    async fn script(&self, t: &TenantRef, sql: &str) -> Result<(), String>;
+    async fn begin(&self, t: &TenantRef) -> Result<Box<dyn EngineTx>, String>;
+    async fn provision(&self, t: &TenantRef) -> Result<(), String>;
+}
+pub enum Route { Primary, ReadPreferred }
+```
+
+`ProxyServer` keeps everything that does not depend on the engine:
+
+- tenant validation;
+- `tx_sessions` and its idle-transaction sweep;
+- `evict_idle`;
+- the metrics labels;
+- the `ERR_*` prefixes, which stay byte-for-byte the same because works-core
+  classifies on them.
+
+The SQLite engine keeps its one cached connection per tenant. The Postgres
+engine has no per-tenant connection; it checks one out of a pool per call.
+
+**Wire contract.** tarpc derives each method's discriminant from its position
+in the trait, so new methods are **appended after `execute_script`**, and
+`sample/client/client.rs` is updated in the same commit. Two methods are added:
+
+- `provision_tenant(tenant_id) -> Result<(), String>`
+- `tenant_info(tenant_id) -> Result<TenantInfo{ backend, dialect }, String>`.
+  works-core uses this to learn which dialect it is speaking (§5).
+
+**Config** (env, in the style of today's `PROXYDB_*`):
+
+| Var | Default | Meaning |
+|---|---|---|
+| `PROXYDB_ENGINES` | `sqlite` | `sqlite`, `postgres`, or `sqlite,postgres` while tenants are migrated |
+| `PROXYDB_PG_PRIMARY_URL` | — | write pool target, as a `postgres://` URL. TLS settings come from `PROXYDB_PG_TLS_*` |
+| `PROXYDB_PG_REPLICA_URLS` | empty | comma-separated read targets. Empty means reads use the primary |
+| `PROXYDB_PG_WRITE_POOL_MAX` | 32 | |
+| `PROXYDB_PG_READ_POOL_MAX` | 32 per replica | |
+| `PROXYDB_PG_TENANT_CONCURRENCY` | 8 | most primary connections one tenant may hold, so one tenant cannot drain the pool |
+| `PROXYDB_PG_MAX_REPLICA_LAG_MS` | 2000 | a replica further behind than this is taken out of rotation |
+| `PROXYDB_PG_READ_ROUTING` | `fenced` | `primary` (kill switch), `fenced` (§4), `replica` (no fence; tests only) |
+| `PROXYDB_PG_AUTO_PROVISION` | `false` | `true` only for the transition window in §8 |
+| `PROXYDB_PG_STATEMENT_TIMEOUT_MS` | 30000 | sent as `statement_timeout` on checkout |
+
+Startup fails fast if `postgres` is in `PROXYDB_ENGINES` and the primary is
+unreachable. That matches how works-server already fails fast on
+`PROXYDB_SERVER_ADDR`.
+
+---
+
+## 4. Read/write split
+
+### Routing by RPC
+
+| RPC | Pool |
+|---|---|
+| `execute_query`, outside a transaction | **read** (subject to the fence) |
+| `execute`, `execute_batch`, `execute_script`, `provision_tenant` | write |
+| `begin_transaction` and every `tx_*` in that session | write: the session holds one primary connection until commit or rollback |
+
+The method decides the route, not the SQL text. One safety net is added:
+`execute_query` with SQL whose first keyword is not `SELECT`/`WITH`/`VALUES`
+goes to the primary. Comments and whitespace are skipped before checking.
+works-core has no `RETURNING`, but this catches any write that comes in
+through `query()` in future. A replica that answers `25006
+read_only_sql_transaction` is retried once on the primary, and the retry is
+counted.
+
+### Reading your own writes: the LSN fence
+
+Without a fence, a caller that writes and then reads straight away would hit a
+lagging replica and not see its own write. works-core does this in many places,
+for example an insert outside a transaction followed by `run_get_*` to return
+the DTO.
+
+1. After any write on the primary commits (`execute`, a batch, a commit, a
+   script), proxydb reads `pg_current_wal_lsn()` on the same connection. It
+   stores that as `tenant_fence[tenant] = max(old, lsn)`. This is a DashMap
+   lookup, with no round trip beyond that one cheap call.
+2. A background task polls each replica every 25 ms for
+   `pg_last_wal_replay_lsn()` and `now() - pg_last_xact_replay_timestamp()`,
+   and caches both.
+3. A read for tenant T goes to a replica R only if
+   `R.replay_lsn >= tenant_fence[T]` and R's lag is within the limit.
+   Otherwise it goes to the primary. Among the replicas that qualify, pick the
+   one with the fewest connections in use.
+4. Fence entries expire after `max lag + 1 s` with no writes. That keeps the
+   map small, and after that any healthy replica is fresh enough.
+
+This gives each tenant **read-your-writes within one proxydb process**, at the
+cost of one cheap `SELECT` per write. Today there is a single proxydb, shared
+by every works-server replica, so this covers the deployment as it stands.
+
+**When proxydb itself is scaled out**, a works-server could write through
+proxydb A and read through proxydb B. Two options:
+
+- route tenants to proxydb instances by hash, so the fence stays local; or
+- add an appended RPC variant that carries a `min_lsn` token, which the
+  provider passes back.
+
+Pick one when that happens. It does not block this plan.
+
+### Replica health
+
+- **Too far behind:** a replica whose lag exceeds the limit is marked down and
+  rejoins when it catches up.
+- **Connection errors:** these take the replica out for 5 s with backoff.
+- **No replicas, or all of them down:** reads use the primary and
+  `proxydb_read_fallback_total` counts them. That is a degradation, not an
+  outage.
+
+---
+
+## 5. Dialect
+
+### End state: portable SQL in works-core
+
+Most of the gap closes by writing SQL that **both engines accept**. SQLite
+3.24+ and Postgres share:
+
+- `INSERT … ON CONFLICT DO NOTHING`;
+- `ON CONFLICT (k) DO UPDATE SET … = excluded.…`;
+- `COALESCE`;
+- `CASE`;
+- `||`;
+- window functions. Turso supports these now; check the version pinned by
+  works-core.
+
+For what is left, works-core gets a small helper keyed on the connection's
+dialect:
+
+```rust
+// works-core src/db/dialect.rs
+pub enum Dialect { Sqlite, Postgres }
+pub trait DbConnection { fn dialect(&self) -> Dialect { Dialect::Sqlite } ... }
+
+pub fn now_text(d: Dialect) -> &'static str;            // the stored text form, see §6
+pub fn date_of(d: Dialect, expr: &str) -> String;       // date(x)
+pub fn add_days(d: Dialect, expr: &str, days: &str) -> String;
+pub fn days_between(d: Dialect, a: &str, b: &str) -> String; // julianday diff
+pub fn fmt_ym(d: Dialect, expr: &str) -> String;        // strftime('%Y-%m', x)
+pub fn list_tables(d: Dialect) -> &'static str;         // sqlite_master / information_schema
+```
+
+`ProxyDbProvider` fills in `dialect()` from `tenant_info` and caches it per
+tenant connection. Turso providers return `Sqlite`. The default keeps every
+existing call site compiling while modules are converted one at a time.
+
+These need **real code branches**, not translation:
+
+- **`rowid` (7 sites).**
+  - `audit.rs` and `workflow_templates.rs` order by insertion. Give
+    `aud_*` and `wf_dispatch_queue` an explicit `seq INTEGER` column in both
+    dialects (Postgres: `bigint GENERATED ALWAYS AS IDENTITY`). It is
+    backfilled from `rowid` in SQLite.
+  - `migration.rs:576` pages through *any* table by `rowid`. Order by the
+    primary key on Postgres.
+  - `account.rs:1973` is a test.
+- **`sqlite_master` (8 sites).** These are in `verification.rs`,
+  `migrations.rs` and `migration.rs`. Use `list_tables` /
+  `information_schema.triggers` / `pg_views`.
+- **`PRAGMA` / `BEGIN IMMEDIATE`.** These live in `turso_backend.rs` only, so
+  they never reach proxydb.
+- **`LIKE` (48).** Every search box that relies on SQLite's ASCII
+  case-insensitive `LIKE` becomes `LOWER(x) LIKE LOWER(?)`, which is portable.
+
+### Bridge: the translator in proxydb
+
+works-core will not be converted in one release, so the Postgres engine
+**rewrites incoming SQL** before it prepares it. The rewrites are:
+
+| Rewrite | How |
+|---|---|
+| `?` → `$n` | a tokenizer that skips `'…'`, `"…"` and comments. This one is always on and never removed |
+| `INSERT OR IGNORE` / `OR REPLACE` | AST rewrite with `sqlparser` (SQLite dialect in, PostgreSQL dialect out). `OR REPLACE` needs the conflict target: take it from the registry's cached primary key and unique-index metadata for the table |
+| `strftime(fmt, x)` | map the formats works-core actually uses (`%Y-%m-%d`, `%Y-%m`, `%Y`, `%H:%M`, `%s`, `%w`, …) to `to_char`/`extract`. An unknown format is an **error**, not a pass-through |
+| `date(x[, mods])`, `datetime(x[, mods])`, `julianday(x)` | map to `to_char((x)::timestamp + interval …, 'YYYY-MM-DD[ HH24:MI:SS]')` and an epoch difference. The modifiers used are `'now'`, `'±N days'`, `'start of month'`, `'+N seconds'` and `'localtime'`; the last is not used, so it errors |
+| `IFNULL` | `COALESCE` |
+| `printf` (2) | `format` |
+
+The translation is **cached per SQL string**: works-core's SQL is static text,
+so the hit rate is effectively 100%.
+
+Every rewrite increments `proxydb_translate_total{rule}`. That counter is the
+burn-down chart: once works-core is portable it reads zero, and the AST rules
+are deleted. The placeholder rewrite stays. A statement that fails to parse is
+sent as-is and counted as `proxydb_translate_passthrough_total`. Postgres then
+returns a `ERR_SQL` error that names it.
+
+### Type coercion at bind time
+
+SQLite accepts `'5'` for an `INTEGER` column. Postgres refuses it. The engine
+prepares each statement **with no declared parameter types**, reads the types
+Postgres inferred, and converts each `ProxyValue` to that type:
+
+| Inferred | from `Integer` | from `Real` | from `Text` | from `Null` |
+|---|---|---|---|---|
+| int2/4/8 | as-is | refuse if it has a fraction | parse, else `ERR_SQL` | NULL |
+| float4/8 | widen | as-is | parse | NULL |
+| text | `to_string` | `to_string` (shortest round-trip, as SQLite prints it) | as-is | NULL |
+| bool | `!= 0` | — | `'0'/'1'/'true'/'false'` | NULL |
+| bytea | — | — | — | NULL |
+| unknown / text-ish | as text | as text | as text | NULL |
+
+The conversion back to `ProxyValue` mirrors this:
+
+- int → `Integer`;
+- float8/float4 → `Real`;
+- numeric → `Real`, and the schema avoids `numeric` (§6);
+- text/varchar/json → `Text`;
+- bytea → `Blob`;
+- bool → `Integer(0|1)`, because `DbRow::get::<bool>` already reads 0/1;
+- timestamp → `Text` in SQLite's format.
+
+**Prepared statement cache.** Each connection keeps an LRU **keyed by
+`(schema, sql)`**. Postgres re-plans when `search_path` changes, but keying on
+the schema also keeps the inferred types for one tenant from being used for
+another. It costs nothing, because statements repeat per tenant.
+
+---
+
+## 6. Schema and migrations on Postgres
+
+**Layout.** works-core gains `migrations/pg/`:
+
+- `0000_baseline.sql` creates the schema exactly as SQLite version 195 has it,
+  then inserts versions 1..195 into `schema_migrations`;
+- from version 196 on, each migration is written for both engines:
+  - `migrations/NNNN_x.sql` (SQLite) and `migrations/pg/NNNN_x.sql`; or
+  - a single file marked portable, for the common `ADD COLUMN` case.
+
+`run_migrations` picks its set from `conn.dialect()`. A CI test fails if a
+version exists in one set and not the other.
+
+**Seeds.** Seeds are mostly `INSERT OR IGNORE`. They are converted to
+`ON CONFLICT DO NOTHING`, which is portable, and then shared. Demo seeds use
+the same files.
+
+**Building the baseline** (generated, then corrected by hand):
+
+1. A one-off tool reads `sqlite_master` from a freshly migrated `test_db()`
+   and emits a draft `CREATE TABLE`, mapping types:
+   - `INTEGER` → `bigint`;
+   - `REAL` → `double precision`. Money stays a float on purpose: changing it
+     to `numeric` would change rounding and break the hash chain, so that is a
+     separate project;
+   - `TEXT` → `text`;
+   - `BLOB` → `bytea`;
+   - `INTEGER PRIMARY KEY` → `bigint GENERATED BY DEFAULT AS IDENTITY`.
+2. **Timestamps stay `text`.** The default is
+   `to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`, wrapped as
+   `proxydb_now_text()` in `public`. That is byte-identical to SQLite's
+   `current_timestamp`, so the stored values match:
+   - text comparisons and `ORDER BY created_at` keep working;
+   - hash chains carry over unchanged;
+   - the translator can map `current_timestamp` inside DML to the same
+     function.
+3. Views (14) are ported by hand, using the dialect helpers.
+4. **Triggers (16)** become PL/pgSQL functions plus `CREATE TRIGGER … EXECUTE
+   FUNCTION`. The two groups that matter are:
+   - **The ledger guards** (`0096_acc_ledger_guards.sql`). The messages must
+     match: `RAISE(ABORT, 'msg')` → `RAISE EXCEPTION 'msg'`. works-core's
+     `error_codes::classify` and its tests match on the message text, and
+     proxydb maps SQLSTATE `P0001` to `ERR_SQL<msg>`, the same shape as today.
+   - **The hash chain** (`0099_acc_hash_chain.sql`). `trg_je_post_chained`
+     checks that a flip carries `post_seq` and `entry_hash`. The hash itself
+     is computed in Rust (`ledger_chain::post_draft`), so the trigger only
+     validates, and the port is mechanical.
+   - The `JOURNAL_REBUILDS` dance (drop triggers, rebuild table, restore) is
+     SQLite-only. Postgres has `ALTER TABLE`, so pg migrations do not rebuild
+     tables.
+5. Indexes and unique constraints are copied. A partial index (`WHERE`) works
+   as-is.
+
+**Running migrations.** `execute_script` on Postgres runs **inside one
+transaction**, because Postgres has transactional DDL. A failed migration then
+leaves nothing behind, which is better than SQLite does today. The script runs
+with `simple_query` (multi-statement, no parameters), with `search_path` set to
+the tenant's schema. `run_migrations` on each tenant keeps working unchanged.
+
+---
+
+## 7. Transactions and the single-writer assumption
+
+- `begin_transaction` checks out a **primary** connection, sets
+  `search_path`, and runs `BEGIN ISOLATION LEVEL READ COMMITTED`. It then runs
+  **`SELECT pg_advisory_xact_lock(hashtext('proxydb:' || $tenant))`**.
+
+  That lock is the Postgres equivalent of `BEGIN IMMEDIATE`. Write
+  transactions for one tenant serialize, exactly as they do today, so these
+  keep their guarantees without being rewritten:
+  - `generate_sequenced_no`'s `COUNT(*)`;
+  - the hash chain's `post_seq`;
+  - the auction close path;
+  - every other read-then-write.
+
+  Other tenants are unaffected. Readers are never blocked, because the lock
+  only serializes writers.
+- `execute_batch` and single-statement `execute` take the same lock inside
+  their implicit transaction. The lock costs one extra round trip per write
+  and nothing per read.
+- **Relaxing it** is a later, per-path decision, not part of this plan. For
+  example, `generate_sequenced_no` could move to a per-prefix counter table
+  updated with `UPDATE … RETURNING` and skip the tenant lock. Lock-wait time
+  per tenant is a metric (§9), so whether it matters will be visible.
+- **Idle transactions.** The existing sweep (`evict_expired_transactions`)
+  rolls back and returns the connection to the pool. The server also sets
+  `idle_in_transaction_session_timeout` to the same value plus 5 s, so a
+  proxydb crash cannot leave a session holding the tenant lock.
+- **Unexpected drops.** Every checkout runs `DISCARD ALL` when it goes back to
+  the pool if it was dropped while unhealthy. A healthy return only resets
+  `search_path`. deadpool's `recycle` hook does this.
+- `ERR_TX_*` prefixes and the semantics of `tx_id` are unchanged.
+
+---
+
+## 8. Provisioning, the registry, and moving tenants
+
+**Provisioning (new tenants).** works-server's registration flow today opens a
+connection to a new tenant id and runs migrations; the file appears as a side
+effect. With Postgres:
+
+1. works-server calls `provision_tenant(id)`. proxydb runs
+   `CREATE SCHEMA t_<id>`, inserts the registry row (`backend='postgres'`,
+   `state='active'`), and returns. It is idempotent.
+2. Then `run_migrations` runs as it does today.
+
+Until works-server makes that call, `PROXYDB_PG_AUTO_PROVISION=true`
+provisions on first contact, the same as today's file behaviour. Turn it off as
+soon as the works-server change ships. With it off, an unknown tenant gets
+`ERR_INVALID_TENANT`.
+
+**Moving one existing tenant from SQLite to Postgres** uses
+`proxydb-migrate --tenant <id>`, a new binary in this crate:
+
+1. Set registry `state='migrating'`. Writes for that tenant then fail with a
+   new, retriable `ERR_TENANT_MIGRATING` prefix. Reads still go to SQLite. Take
+   a checkpoint of the SQLite file.
+2. Provision the schema and apply the pg baseline plus every later pg
+   migration, **up to the version the SQLite file has recorded**. Refuse to
+   continue if they differ.
+3. Copy each table with `COPY … FROM STDIN (FORMAT binary)`, converting values
+   with the same coercion table as §5. Disable triggers per table during the
+   copy (`ALTER TABLE … DISABLE TRIGGER USER`): posted ledger rows would
+   otherwise be refused, because the guards forbid inserting posted entries
+   directly. Re-enable them before verifying.
+4. Bump the identity sequences to `max(id)+1`.
+5. Verify, using the same code works-core runs nightly:
+   - row counts per table;
+   - `verification::check_hash_chain`;
+   - `check_ledger_triggers_present`;
+   - the stock reconciliation view.
+
+   Any mismatch drops the schema, sets the state back to `active` on SQLite,
+   and exits non-zero.
+6. Set `backend='postgres'` and `state='active'`. Keep the SQLite file
+   read-only as `<id>.db.migrated` for the rollback window.
+
+**Rollback** of a migrated tenant runs the same tool in reverse
+(`--to sqlite`). Writes made after the move are copied back too, so the
+rollback window is real and not just "restore an old file".
+
+Downtime is per tenant and lasts as long as the copy takes. The largest tenant
+today is a few hundred MB, so expect seconds to a minute. That needs no
+logical replication or dual-write machinery.
+
+---
+
+## 9. Observability
+
+The existing `metrics` names are extended with an `engine` label, and these
+are added:
+
+- `proxydb_pg_pool_in_use{pool="write|read:<replica>"}`, `…_wait_seconds`
+- `proxydb_read_route_total{target="replica|primary", reason="fenced|lagging|down|no_replicas|non_select"}`
+- `proxydb_replica_lag_seconds{replica}`, `proxydb_replica_up{replica}`
+- `proxydb_tenant_lock_wait_seconds` (histogram), which shows whether the
+  advisory lock in §7 needs to be relaxed
+- `proxydb_translate_total{rule}`, `proxydb_translate_passthrough_total`, the
+  burn-down chart for §5
+- `proxydb_tenant_state{state}` from the registry
+
+The `/healthz` endpoint reports the primary as required and the replicas as
+optional, so a lost replica degrades the service without failing it.
+
+---
+
+## 10. Phases
+
+Each phase ships on its own. SQLite stays the default until Phase 5.
+
+### Phase 0: engine seam (proxydb only, no behaviour change)
+- [ ] Split `lib.rs` into `server/`, `engine/sqlite.rs` and `registry.rs` (a stub with SQLite only), as in §3
+- [ ] Rewrite proxydb's stale `CLAUDE.md`. It still says "single file, no lib, port 8000, no TLS"; the code has a lib, mTLS and port 8443
+- [ ] `cargo test` green; works-core `--features test-support --test proxydb_backend` green against the new rev
+
+### Phase 1: Postgres engine, primary only
+- [ ] `engine/postgres.rs` with deadpool and rustls, `search_path` per checkout, the bind coercion, and the `(schema, sql)` statement cache
+- [ ] Registry table, `provision_tenant` and `tenant_info` appended to the trait, plus `sample/client/client.rs`
+- [ ] Advisory tenant lock on every write path (§7)
+- [ ] Translator: placeholders always, and the AST rules behind `PROXYDB_PG_TRANSLATE=true`
+- [ ] Tests (`tests/postgres.rs`, `testcontainers` `postgres:17`):
+  - every RPC;
+  - isolation: a tenant cannot see another tenant's table, even by qualified name, under the per-schema grant;
+  - coercion in both directions;
+  - an idle transaction swept, after which the lock is released;
+  - two concurrent `begin_transaction` calls on one tenant serialize, and on two tenants they do not;
+  - an unknown tenant is refused when auto-provision is off.
+
+### Phase 2: works-core speaks Postgres
+- [ ] `Dialect` on `DbConnection`, plus `src/db/dialect.rs` helpers
+- [ ] `migrations/pg/0000_baseline.sql`, with 14 views and 16 triggers ported; the parity check between the two migration sets
+- [ ] Fix the `rowid` and `sqlite_master` sites (§5). `LIKE` becomes `LOWER()`
+- [ ] Rewrite `INSERT OR IGNORE`/`OR REPLACE` to portable `ON CONFLICT` across src and seeds. This is mechanical and the Turso suite stays green
+- [ ] `test_db_pg()` behind a `pg-tests` feature. Migrate once into a template database, then `CREATE DATABASE … TEMPLATE` per test, or `CREATE SCHEMA` from a dump. Connect through an in-process `ProxyServer`, as `tests/proxydb_backend.rs` already does
+- [ ] **Run the full works-core suite (2,208 tests) on Postgres.** That is the acceptance bar. Work module by module, and watch the `proxydb_translate_total` counts fall
+- [ ] works-desktop and the Turso suite stay green throughout. That is the other half of the acceptance bar
+
+### Phase 3: read/write split
+- [ ] Read pools, replica health polling, the LSN fence, the non-`SELECT` guard, and the retry on `25006`
+- [ ] Tests with testcontainers: a primary plus a streaming replica, with lag simulated by `pg_wal_replay_pause()`:
+  - a write followed by a read returns the write while the replica is paused;
+  - with no recent writes, reads go to the replica;
+  - a replica past the lag limit is out of rotation;
+  - with the replica down, reads fall back to the primary.
+- [ ] works-server `cargo test --workspace` against a stack that has a replica
+
+### Phase 4: provisioning and migration tooling
+- [ ] works-server calls `provision_tenant` during registration, then `PROXYDB_PG_AUTO_PROVISION=false`
+- [ ] `proxydb-migrate` in both directions, with verification (§8)
+- [ ] The compose stack gains `postgres-primary` and `postgres-replica` services; works-server's `## Docker for testing` documents them
+- [ ] works-web `npm run test:e2e` green with `PROXYDB_ENGINES=postgres`, plus the full-stack flows (register, onboarding, invite staff, tenant switch)
+- [ ] The Berlin88 auction phases (12, 13) on the Postgres stack. The auction close path is the busiest writer
+
+### Phase 5: rollout
+- [ ] New tenants on Postgres; existing tenants stay on SQLite
+- [ ] Move `works-main-db` and internal tenants first, then the rest in batches, with `proxydb-migrate` verification on each
+- [ ] Turn replicas on once the primary is stable (`PROXYDB_PG_READ_ROUTING=fenced`)
+- [ ] When no SQLite tenant is left on the server, set `PROXYDB_ENGINES=postgres`. The SQLite engine code stays, because works-core's own tests use it through `proxydb_backend`
+- [ ] Backups: WAL archiving (pgBackRest or the managed provider's), a restore drill for one schema, and a PITR drill for the cluster
+
+---
+
+## 11. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Behaviour differs in ways the suite does not cover: text vs integer comparison, `LIKE` case, integer division (`5/2` is `2` in both, but `5/2.0` …), NULL ordering (SQLite sorts NULL first in ASC, Postgres last) | Run the full suite on Postgres (Phase 2) and the E2E (Phase 4). Search for `ORDER BY` on nullable columns and add `NULLS FIRST` through a dialect helper |
+| Float money drifts between engines | Both use IEEE double, and values are stored as they were sent. `ROUND()` agrees for doubles. The hash chain is verified after each tenant moves |
+| The advisory lock becomes a bottleneck for a busy tenant | It is the same ceiling as today's SQLite writer, so it is no regression. `proxydb_tenant_lock_wait_seconds` shows where to relax it |
+| Catalog bloat with thousands of schemas | Shard tenants across clusters through the registry. Watch `pg_class` size and `pg_dump` time |
+| Translator rules hide bugs | An unknown `strftime` format or date modifier is an error, never a guess. The rules are deleted once their counters read zero |
+| `search_path` leaks across tenants on a reused connection | It is set on every checkout and reset on every return. The statement cache is keyed by schema. A test runs two tenants on a pool of size 1 |
+| Replica lag shows stale data to *another* user of the same tenant | That is acceptable: it is bounded by `MAX_REPLICA_LAG_MS`, and the fence makes it apply only to reads made after another session's write |
+| Two copies of every migration drift | A CI parity test on versions, plus the full suite on both engines |
+
+## Open questions
+
+1. Managed Postgres (RDS, Cloud SQL, Neon) or self-hosted? This changes how
+   replicas are discovered (a reader endpoint vs a list) and how backups work,
+   but not the design.
+2. Which tenant is largest, in rows and file size? That sets the realistic
+   per-tenant migration window in §8.
+3. Should money move to `numeric` at some point? It is out of scope here,
+   because it changes rounding and so the hash chain.
