@@ -48,6 +48,7 @@ fn settings(url: String, translate: bool) -> PgSettings {
         read_pool_max: 4,
         max_replica_lag_ms: 2000,
         read_routing: proxydb::ReadRouting::Fenced,
+        replica_read_timeout_ms: 2000,
     }
 }
 

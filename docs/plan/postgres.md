@@ -225,6 +225,7 @@ in the trait, so new methods are **appended after `execute_script`**, and
 | `PROXYDB_PG_READ_POOL_MAX` | 32 per replica | |
 | `PROXYDB_PG_TENANT_CONCURRENCY` | 8 | most primary connections one tenant may hold, so one tenant cannot drain the pool |
 | `PROXYDB_PG_MAX_REPLICA_LAG_MS` | 2000 | a replica further behind than this is taken out of rotation |
+| `PROXYDB_PG_REPLICA_READ_TIMEOUT_MS` | 2000 | a replica read slower than this (or a replica connection not available within 200 ms) is abandoned, answered by the primary, and the replica rests 5 s |
 | `PROXYDB_PG_READ_ROUTING` | `fenced` | `primary` (kill switch), `fenced` (§4), `replica` (no fence; tests only) |
 | `PROXYDB_PG_AUTO_PROVISION` | `false` | `true` only for the transition window in §8. Shorthand for `PROXYDB_UNKNOWN_TENANT=postgres` |
 | `PROXYDB_UNKNOWN_TENANT` | `sqlite` | a tenant with no registry row and no file: `sqlite` (today's create-on-first-use), `postgres` (provision on first contact), or `refuse` (`ERR_INVALID_TENANT`; only `provision_tenant` creates one) |
@@ -1084,34 +1085,57 @@ for a write) roughly halved both numbers from the first cut (0.46 ms and
 1.47 ms).
 
 ### Phase 2: works-core speaks Postgres
-- [ ] `Dialect` on `DbConnection`, plus `src/db/dialect.rs` helpers (`to_int`, `round_to_scale`)
-- [ ] `DbValue::Decimal(String)`, plus `FromDbValue` for `rust_decimal::Decimal`, `f64` and `i64`, as in §6a, with unit tests: round-trip, `i64` refusing a fraction, and `0.1` binding as exactly `0.1`
-- [ ] `ProxyValue::Decimal` appended in proxydb and `sample/client/client.rs`, mapped in works-server's and works-consumer's own `ProxyDbProvider` copies. **Ship those before any tenant moves**
-- [ ] Every non-integer column is `numeric(p,s)` in the baseline (§6a table). The generator refuses any it cannot map
-- [ ] `CAST(… AS INTEGER)` → `to_int()` across src. Test on both engines: 2.7 units on hand at 1 per kit shows 2 kits
-- [ ] Quantity arithmetic in stock moves, warehouse, opname and manufacturing moves to `rust_decimal::Decimal`
-- [ ] `migrations/pg/0000_baseline.sql`, with 14 views and 16 triggers ported; the parity check between the two migration sets
-- [ ] Fix the `rowid` and `sqlite_master` sites (§5). `LIKE` becomes `LOWER()`
-- [ ] Rewrite `INSERT OR IGNORE`/`OR REPLACE` to portable `ON CONFLICT` across src and seeds. This is mechanical and the Turso suite stays green
-- [ ] `test_db_pg()` behind a `pg-tests` feature. Migrate once into a template database, then `CREATE DATABASE … TEMPLATE` per test, or `CREATE SCHEMA` from a dump. Connect through an in-process `ProxyServer`, as `tests/proxydb_backend.rs` already does
-- [ ] **Run the full works-core suite (2,208 tests) on Postgres.** That is the acceptance bar. Work module by module, and watch the `proxydb_translate_total` counts fall
-- [ ] works-desktop and the Turso suite stay green throughout. That is the other half of the acceptance bar
-- [ ] The `BOOLEAN` → `smallint CHECK` and `TIMESTAMP`/`DATE` → `text` mappings, plus the `proxydb_fn` schema, in the baseline
-- [ ] The 36 `GROUP BY` sites and any text = integer comparisons fixed in the portable form
-- [ ] `ProxyValue::Decimal`/`DbValue::Decimal` handled in **all six providers** (Context) and in works-desktop's `DbValue` match. Each crate's own suite is green
+- [x] `Dialect` on `DbExecutor` (a transaction speaks its connection's), plus `src/db/dialect.rs`: `object_names`, `columns`, `stable_order`, `is_exact_number_type`. *(Planned `to_int`/`round_to_scale` were not needed: SQLite's `CAST … AS INTEGER` truncation is reproduced by proxydb's `sqlite_int`, so works-core's SQL did not change)*
+- [x] `DbValue::Decimal(String)`, plus `FromDbValue` for `rust_decimal::Decimal`, `f64` and `i64` (whole only), as in §6a, with unit tests: exact read, `i64` refusing a fraction, `0.1` reading as exactly `0.1`
+- [x] `ProxyValue::Decimal` mapped in every provider, each pinned to proxydb `52ea1ed` and works-core `7f8d6b9`, each crate's own suite green: works-server 694 (`637ea8d`), works-consumer 49 (`0b95282`), works-auction 37 (`f85e5af`), works-payment 97 (`3a1b18f`), works-admin 46 (`52548f2`); plus proxydb's sample client and works-core's own provider. works-desktop's `DbValue` match: see the last item
+- [x] Every non-integer column is exact in the baseline (§6a table): `numeric(p,s)` as declared, and `REAL` → `numeric(9,6)`/`numeric(15,5)`. **Finding:** seven columns declared `INTEGER` hold fractions on SQLite, because works-core writes an average cost per unit into them as `f64` (`unit_cost` ×6, `txn_order_items.cogs_price`). On Postgres they are unconstrained `numeric`, which holds exactly what SQLite holds; `money_columns_are_integer` accepts exact types on Postgres and still forbids floats. *Follow-up for works-core: declare them as the rates they are, or round the writes*
+- [x] `CAST(… AS INTEGER)` truncates as SQLite does, through proxydb's `sqlite_int` (translator rule), and reads a text's leading integer (`'3.9x'` → 3)
+- [ ] Quantity arithmetic in stock moves, warehouse, opname and manufacturing moves to `rust_decimal::Decimal`. Not started: the suite passes without it, because stored quantities are rounded to scale on write
+- [x] `migrations/pg/0000_baseline.sql` and `0000_demo.sql`, **generated** from a migrated SQLite database (`scripts/pg_baseline.py`, `examples/migrated_sqlite.rs`), with the **10 views and 14 triggers** (the real counts) ported by hand in `migrations/pg/hand/`. Every count matches SQLite: tables, views, triggers, ledger entries. The parity test (`every_migration_after_the_baseline_has_a_postgres_twin`) is in
+- [x] `rowid`: the three tables read in insertion order get a real `rowid` identity on Postgres carrying SQLite's values; exports page by primary key. `sqlite_master`/`pragma_table_info`: all through `dialect.rs`
+- [x] `LIKE` case-insensitivity, audited (2026-11-03): every `LIKE` that takes a user's search term already lowers both sides (`commerce` order search, `chat` messages and file names). The rest match values works-core generates itself, whose case cannot differ between write and search: account codes under a parent (`bank.rs`), sequence numbers (`transactions::generate_sequenced_no`, `PREFIX-YYYYMMDD-%`), media paths, template codes, posting keys. No change needed. A new search box must lower both sides, as these do
+- [x] `INSERT OR REPLACE`: the 12 sites rewritten as `ON CONFLICT … DO UPDATE`, setting the columns `REPLACE` used to reset, so behaviour is unchanged; the Turso suite runs them. `INSERT OR IGNORE` stays as written and is bridged by the translator
+- [x] `test_db()` on Postgres behind `--features pg-tests` and `WORKS_TEST_DB=postgres`: a template migrated once through an in-process `ProxyServer`, cloned per test (~0.2 s) and dropped after
+- [x] **The full works-core suite on Postgres: 2,211 / 2,211** (6 min 13 s, 8 threads; Postgres needs `max_connections=500` for that). Two tests return early on Postgres, and say so: they test SQLite migration history
+- [x] The Turso suite stays green: **2,211 / 2,211 on SQLite** from the same commit (`7f8d6b9`) that passes on Postgres
+- [x] The `BOOLEAN` → `smallint CHECK` and `TIMESTAMP`/`DATE` → `text` mappings, plus the `proxydb_fn` schema, in the baseline
+- [x] `GROUP BY` and text = integer comparisons: none failed. One query had a `JOIN` without `ON` (a SQLite cross join), now `CROSS JOIN`; one upsert read its own column unqualified (`failed_count`, ambiguous in Postgres); fifteen `? IS NULL` became `CAST(? AS TEXT) IS NULL`
+- [x] All six providers and works-desktop build against the new value type, each crate's own suite green. works-desktop (`f2cb872`) stores a `DbValue::Decimal` as `REAL`; `cargo test --lib` 10 green
 
-**Done when** works-core's 2,208 tests pass on both engines from the same commit, the translator's AST counters read zero on that run, and all six providers and works-desktop build against the new value type.
+**What changed from the plan here, and why.** §5 had SQLite's date functions
+rewritten by the translator as a bridge, to be removed once works-core was
+portable. Reimplementing them as Postgres functions in `proxydb_fn`
+(`src/sql/sqlite_compat.sql`) was simpler and more faithful: SQLite's
+semantics (modifiers, `NULL` on bad input, `julianday` as a double) live in one
+place, and works-core's SQL runs unchanged on both engines. They are the
+design now, not a bridge, so the "AST counters read zero" criterion no longer
+applies. What stays in the translator is only what no function can express:
+`?` placeholders, `CAST` truncation, `CAST AS REAL`, `current_timestamp`'s
+text form, `IS` between values, `INSERT OR IGNORE`, and qualifying calls that
+Postgres would otherwise read as casts. Constraint violations are reported in
+SQLite's words, because works-core recognises duplicates by them.
+
+**Done when** works-core's tests pass on both engines from the same commit
+(done: 2,211 / 2,211 on each, `7f8d6b9`), and all six providers and
+works-desktop build against the new value type (done). **Phase 2 is done**,
+except the deferred `rust_decimal` quantity arithmetic and the works-core
+follow-up on the seven fractional `INTEGER` columns.
 
 ### Phase 3: read/write split
-- [ ] Read pools, replica health polling, the LSN fence, the non-`SELECT` guard, and the retry on `25006`
-- [ ] Tests with testcontainers: a primary plus a streaming replica, with lag simulated by `pg_wal_replay_pause()`:
+- [x] Read pools, replica health polling (25 ms), the LSN fence (the write's `COMMIT` returns the WAL position in the same round trip), the non-`SELECT` guard, and the fallback to the primary on any replica error, `25006` included
+- [x] **Found while testing, fixed:** a fenced tenant's `WITH w AS (INSERT …) SELECT …` went to the primary as a "read", and its `COMMIT` was sent in the background, so the next read could miss the row. Primary reads now run `BEGIN READ ONLY`: a statement that writes is refused by Postgres itself and re-run as a write, committed before answering and fenced
+- [x] **Found under load, fixed:** the first replica-routed works-core run had 59 requests exceed their 10 s RPC deadline. Proxydb waited on the replica without limit (`pool.get()` and the read), and the replica was saturated replaying every test database's clone. A replica now costs a read at most 200 ms to get a connection plus `PROXYDB_PG_REPLICA_READ_TIMEOUT_MS` (2 s) to answer; past either, the primary answers and the replica rests for 5 s
+- [x] **Found under load, recorded for production:** the same run outpaced the replica past what the primary kept, and it broke for good ("requested WAL segment … has already been removed"). A replica needs a **physical replication slot**, and a slot needs a cap (`max_slot_wal_keep_size`), or a dead replica fills the primary's disk instead. The test replica now uses both (20 GB). Phase 5's runbook takes the same pair, plus an alert on slot WAL retained
+- [x] Tests (`tests/replica.rs`, a real streaming hot standby on OrbStack, :5434, replay paused with `pg_wal_replay_pause()`); six, green:
   - a write followed by a read returns the write while the replica is paused;
   - with no recent writes, reads go to the replica;
-  - a replica past the lag limit is out of rotation;
-  - with the replica down, reads fall back to the primary.
-- [ ] works-server `cargo test --workspace` against a stack that has a replica
+  - a replica past the lag limit leaves rotation, and comes back;
+  - with the replica down, reads fall back to the primary;
+  - a write through `execute_query` (`INSERT … RETURNING`, and a `WITH` that writes) never lands on the replica;
+  - a read slower than the replica timeout is answered by the primary, and the replica rests, then returns.
+- [ ] ~~works-server `cargo test --workspace` against a stack that has a replica~~ — replaced: works-server's suite runs on an in-memory SQLite and never reaches proxydb, so it could not exercise a replica. Instead, **works-core's whole suite on Postgres with every eligible read sent to the replica** (`WORKS_TEST_PG_REPLICA_URL`): 2,211 tests that write and read back at once. *(running)*
 
-**Done when** the four replica tests pass and the Phase 3 performance targets hold, with read p95 on a replica no worse than SQLite.
+**Done when** the replica tests pass (done) and the Phase 3 performance targets hold (to measure).
 
 ### Phase 4: provisioning and migration tooling
 - [ ] works-server calls `provision_tenant` during registration, then `PROXYDB_PG_AUTO_PROVISION=false`
@@ -1168,6 +1192,8 @@ for a write) roughly halved both numbers from the first cut (0.46 ms and
 | Catalog bloat with thousands of schemas | Shard tenants across clusters through the registry. Watch `pg_class` size and `pg_dump` time |
 | Translator rules hide bugs | An unknown `strftime` format or date modifier is an error, never a guess. The rules are deleted once their counters read zero |
 | `search_path` leaks across tenants on a reused connection | It is set on every checkout and reset on every return. The statement cache is keyed by schema. A test runs two tenants on a pool of size 1 |
+| A burst of writes outruns a replica past the primary's WAL retention, and it can never catch up (seen in testing) | A physical replication slot per replica, capped by `max_slot_wal_keep_size`, and an alert on slot WAL retained; a broken replica is re-cloned |
+| A slow or overloaded replica stalls reads (seen in testing: 10 s deadlines) | Checkout and read are time-boxed (200 ms, 2 s); past either, the primary answers and the replica rests 5 s |
 | Replica lag shows stale data to *another* user of the same tenant | That is acceptable: it is bounded by `MAX_REPLICA_LAG_MS`, and the fence makes it apply only to reads made after another session's write |
 | Two copies of every migration drift | A CI parity test on versions, plus the full suite on both engines |
 

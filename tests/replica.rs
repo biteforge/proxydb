@@ -83,6 +83,7 @@ async fn harness(replicas: Vec<String>) -> Harness {
         read_pool_max: 4,
         max_replica_lag_ms: MAX_LAG_MS,
         read_routing: ReadRouting::Fenced,
+        replica_read_timeout_ms: 2000,
     };
     let dir = tempfile::tempdir().unwrap();
     let server = ProxyServer::with_postgres(dir.path(), settings, UnknownTenant::Refuse).await.expect("server");
@@ -224,4 +225,79 @@ async fn a_write_through_execute_query_never_lands_on_the_replica() {
     let rows = h.client.execute_query(ctx(), t, "SELECT count(*) FROM n".into(), vec![]).await.unwrap().unwrap();
     // Read back from wherever: both rows exist exactly once.
     assert_eq!(rows.rows, vec![vec![ProxyValue::Integer(2)]]);
+}
+
+// Every write, read straight back, many times: the fence must hold for each
+// one, whether the read lands on the replica or the primary. Run against a
+// primary with synchronous_commit=off, this caught the fence reading
+// pg_current_wal_lsn() (written) instead of the insert position.
+#[tokio::test]
+async fn every_write_is_read_back_at_once_three_hundred_times() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness(vec![String::new()]).await;
+    let t = h.tenant("loop").await;
+    assert!(h.settles_on_replica(&t, true, Duration::from_secs(5)).await);
+    for i in 1..=300i64 {
+        h.client.execute(ctx(), t.clone(), "INSERT INTO n VALUES ($1)".into(), vec![i.into()]).await.unwrap().unwrap();
+        let rows = h.client.execute_query(ctx(), t.clone(), "SELECT count(*) FROM n".into(), vec![]).await.unwrap().unwrap();
+        assert_eq!(rows.rows, vec![vec![ProxyValue::Integer(i)]], "write {i} was not read back");
+        // Every tenth write, let the replica catch up, so reads go there.
+        if i % 10 == 0 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_slow_replica_read_is_answered_by_the_primary_and_the_replica_rests() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness(vec![String::new()]).await;
+    let t = h.tenant("slow").await;
+    assert!(h.settles_on_replica(&t, true, Duration::from_secs(5)).await);
+    // Longer than the 2 s replica read timeout: abandoned there, run again
+    // on the primary, and answered.
+    let rows = h
+        .client
+        .execute_query(ctx(), t.clone(), "SELECT 1 FROM pg_sleep(2.5)".into(), vec![])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.rows, vec![vec![ProxyValue::Integer(1)]]);
+    // The replica rests for a while: reads skip it.
+    assert!(!h.on_replica(&t).await, "a replica that just timed out was used again at once");
+    assert!(h.settles_on_replica(&t, true, Duration::from_secs(8)).await, "the replica never came back after resting");
+}
+
+// Phase 3's performance gate (§10): point-read p95 through a replica against
+// the primary, same data, same RPC path. Ignored by default:
+//   cargo test --release --features pg-tests --test replica bench -- --ignored --nocapture
+#[tokio::test]
+#[ignore]
+async fn bench_point_read_on_the_replica_against_the_primary() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness(vec![String::new()]).await;
+    let t = h.tenant("bench").await;
+    for i in 0..200i64 {
+        h.client.execute(ctx(), t.clone(), "INSERT INTO n VALUES ($1)".into(), vec![i.into()]).await.unwrap().unwrap();
+    }
+    assert!(h.settles_on_replica(&t, true, Duration::from_secs(5)).await);
+    let p95 = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() * 95 / 100]
+    };
+    let mut replica = Vec::new();
+    for i in 0..2000i64 {
+        let s = Instant::now();
+        h.client.execute_query(ctx(), t.clone(), "SELECT v FROM n WHERE v = $1".into(), vec![(i % 200).into()]).await.unwrap().unwrap();
+        replica.push(s.elapsed().as_secs_f64() * 1000.0);
+    }
+    // The same reads, fenced onto the primary by a write before each.
+    let mut primary = Vec::new();
+    for i in 0..500i64 {
+        h.client.execute(ctx(), t.clone(), "UPDATE n SET v = v WHERE v = $1".into(), vec![(i % 200).into()]).await.unwrap().unwrap();
+        let s = Instant::now();
+        h.client.execute_query(ctx(), t.clone(), "SELECT v FROM n WHERE v = $1".into(), vec![(i % 200).into()]).await.unwrap().unwrap();
+        primary.push(s.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!("p95 ms point read: replica {:.3}, primary {:.3}", p95(replica), p95(primary));
 }

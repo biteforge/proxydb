@@ -37,7 +37,7 @@ and the client.
 ## Commands
 
 ```bash
-cargo test                                  # 43 tests, no network, no TLS
+cargo test                                  # 45 tests, no network, no TLS
 
 # The Postgres engine, against a real Postgres (OrbStack, port 5433):
 docker run -d --name proxydb-pg-primary -p 5433:5432 \
@@ -45,6 +45,19 @@ docker run -d --name proxydb-pg-primary -p 5433:5432 \
   -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" postgres:17-alpine
 PROXYDB_TEST_PG_URL=postgres://proxydb:proxydb-dev@localhost:5433/proxydb \
   cargo test --features pg-tests --no-fail-fast   # --no-fail-fast: cargo stops at the first failing binary
+# The read/write split against a real streaming replica on :5434:
+docker network create proxydb-pg; docker network connect proxydb-pg proxydb-pg-primary
+docker exec proxydb-pg-primary psql -U proxydb -d proxydb -c \
+  "CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD 'replicator-dev'"
+docker exec proxydb-pg-primary sh -c "echo 'host replication replicator all scram-sha-256' >> \$PGDATA/pg_hba.conf"
+docker exec proxydb-pg-primary psql -U proxydb -d proxydb -c "SELECT pg_reload_conf()"
+docker run -d --name proxydb-pg-replica --network proxydb-pg -p 5434:5432 -e PGPASSWORD=replicator-dev \
+  --user postgres --entrypoint sh postgres:17-alpine -c 'rm -rf /var/lib/postgresql/data/* &&
+  pg_basebackup -h proxydb-pg-primary -U replicator -D /var/lib/postgresql/data -R -X stream -c fast &&
+  chmod 0700 /var/lib/postgresql/data && exec postgres -D /var/lib/postgresql/data -c max_connections=500'
+PROXYDB_TEST_PG_URL=... PROXYDB_TEST_PG_REPLICA_URL=postgres://proxydb:proxydb-dev@localhost:5434/proxydb \
+  cargo test --features pg-tests --test replica
+# (start the primary with -c wal_level=replica -c max_wal_senders=5 -c max_connections=500)
 # Its benchmark (Phase 1's performance gate), release build:
 PROXYDB_TEST_PG_URL=... cargo test --release --features pg-tests --test postgres bench -- --ignored --nocapture
 cargo build --no-default-features --lib     # what the six consumers compile

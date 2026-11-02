@@ -227,6 +227,7 @@ async fn build_server() -> anyhow::Result<ProxyServer> {
             .collect(),
         read_pool_max: env_or("PROXYDB_PG_READ_POOL_MAX", 32),
         max_replica_lag_ms: env_or("PROXYDB_PG_MAX_REPLICA_LAG_MS", 2000),
+        replica_read_timeout_ms: env_or("PROXYDB_PG_REPLICA_READ_TIMEOUT_MS", 2000),
         read_routing: proxydb::ReadRouting::parse(
             &std::env::var("PROXYDB_PG_READ_ROUTING").unwrap_or_else(|_| "fenced".into()),
         )

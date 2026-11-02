@@ -47,6 +47,10 @@ pub struct PgSettings {
     /// A replica further behind than this is out of rotation.
     pub max_replica_lag_ms: u64,
     pub read_routing: ReadRouting,
+    /// A replica read slower than this is abandoned and answered by the
+    /// primary, and the replica rests (§4: a slow replica costs a read a
+    /// moment, never an outage).
+    pub replica_read_timeout_ms: u64,
 }
 
 /// `PROXYDB_PG_READ_ROUTING` (§4).
@@ -115,6 +119,27 @@ struct Replica {
     replay_lsn: AtomicU64,
     lag_ms: AtomicU64,
     up: AtomicBool,
+    // Out of rotation until then (ms since the epoch) after a timeout or an
+    // error, whatever the poller says meanwhile.
+    resting_until: AtomicU64,
+}
+
+// How long a replica rests after it failed or timed out a read.
+const REPLICA_REST: Duration = Duration::from_secs(5);
+
+fn now_ms() -> u64 {
+    crate::util::now_millis()
+}
+
+impl Replica {
+    fn rest(&self) {
+        self.resting_until.store(now_ms() + REPLICA_REST.as_millis() as u64, Ordering::Relaxed);
+        metrics::counter!("proxydb_replica_rested_total", "replica" => self.name.clone()).increment(1);
+    }
+
+    fn resting(&self) -> bool {
+        now_ms() < self.resting_until.load(Ordering::Relaxed)
+    }
 }
 
 /// Per tenant, the WAL position of its last committed write. A read may go
@@ -149,6 +174,7 @@ pub(crate) struct PostgresEngine {
     replicas: Vec<Arc<Replica>>,
     routing: ReadRouting,
     max_lag_ms: u64,
+    read_timeout: Duration,
     fences: Arc<Fences>,
 }
 
@@ -168,6 +194,7 @@ impl PostgresEngine {
                 replay_lsn: AtomicU64::new(0),
                 lag_ms: AtomicU64::new(u64::MAX),
                 up: AtomicBool::new(false),
+                resting_until: AtomicU64::new(0),
             }));
         }
         let fences = Arc::new(Fences {
@@ -185,6 +212,7 @@ impl PostgresEngine {
             replicas,
             routing: settings.read_routing,
             max_lag_ms: settings.max_replica_lag_ms,
+            read_timeout: Duration::from_millis(settings.replica_read_timeout_ms.max(1)),
             fences,
         })
     }
@@ -202,7 +230,7 @@ impl PostgresEngine {
         let mut reason = "down";
         let mut best: Option<(usize, &Arc<Replica>)> = None;
         for r in &self.replicas {
-            if !r.up.load(Ordering::Relaxed) {
+            if !r.up.load(Ordering::Relaxed) || r.resting() {
                 continue;
             }
             if r.lag_ms.load(Ordering::Relaxed) > self.max_lag_ms {
@@ -258,7 +286,7 @@ async fn poll_replicas(primary: Pool, replicas: Vec<Arc<Replica>>) {
         tick.tick().await;
         let primary_lsn = match primary.get().await {
             Ok(c) => c
-                .query_one("SELECT pg_current_wal_lsn()::text", &[])
+                .query_one("SELECT pg_current_wal_insert_lsn()::text", &[])
                 .await
                 .ok()
                 .and_then(|r| parse_lsn(r.get::<_, &str>(0))),
@@ -392,7 +420,11 @@ impl Lease {
         let Some(fences) = fences else {
             return self.end("COMMIT", ERR_TX_COMMIT).await;
         };
-        let result = self.client().simple_query("COMMIT; SELECT pg_current_wal_lsn()::text").await;
+        // The *insert* position: it includes the commit record just made.
+        // pg_current_wal_lsn() is the position already written out, which
+        // under asynchronous commit can be before that record, so a replica
+        // that replayed exactly that far would not have the write yet.
+        let result = self.client().simple_query("COMMIT; SELECT pg_current_wal_insert_lsn()::text").await;
         self.open = false;
         let messages = result.map_err(|e| pg_err(ERR_TX_COMMIT, e))?;
         for m in messages {
@@ -738,17 +770,26 @@ impl PostgresEngine {
                 return ReadRoute::Primary { refused: false };
             }
         };
-        let client = match replica.pool.get().await {
-            Ok(c) => c,
-            Err(_) => {
-                replica.up.store(false, Ordering::Relaxed);
+        // A replica's pool waits at most a moment for a connection: a busy
+        // or slow replica must not hold a read the primary can answer.
+        let client = match tokio::time::timeout(Duration::from_millis(200), replica.pool.get()).await {
+            Ok(Ok(c)) => c,
+            _ => {
+                replica.rest();
                 metrics::counter!("proxydb_read_fallback_total").increment(1);
                 return ReadRoute::Primary { refused: false };
             }
         };
         let mut lease = Lease { client: Some(client), _permit: None, open: false };
         let c = lease.opening();
-        let result = pipelined(c, &read_prelude(t), run_query(c, sql, params)).await;
+        let attempt = tokio::time::timeout(self.read_timeout, pipelined(c, &read_prelude(t), run_query(c, sql, params))).await;
+        let Ok(result) = attempt else {
+            // Dropping the lease rolls the abandoned read back.
+            drop(lease);
+            replica.rest();
+            metrics::counter!("proxydb_read_fallback_total").increment(1);
+            return ReadRoute::Primary { refused: false };
+        };
         match result {
             Ok(rs) => {
                 lease.end_in_background("COMMIT");
