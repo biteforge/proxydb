@@ -218,6 +218,19 @@ async fn build_server() -> anyhow::Result<ProxyServer> {
         // crash cannot leave a session holding a tenant lock (§7).
         idle_in_transaction_timeout_ms: (tx_timeout_secs + 5) * 1000,
         translate: env_or("PROXYDB_PG_TRANSLATE", false),
+        replica_urls: std::env::var("PROXYDB_PG_REPLICA_URLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        read_pool_max: env_or("PROXYDB_PG_READ_POOL_MAX", 32),
+        max_replica_lag_ms: env_or("PROXYDB_PG_MAX_REPLICA_LAG_MS", 2000),
+        read_routing: proxydb::ReadRouting::parse(
+            &std::env::var("PROXYDB_PG_READ_ROUTING").unwrap_or_else(|_| "fenced".into()),
+        )
+        .map_err(anyhow::Error::msg)?,
     };
     let unknown = if env_or("PROXYDB_PG_AUTO_PROVISION", false) {
         proxydb::UnknownTenant::Postgres

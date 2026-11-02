@@ -9,7 +9,9 @@
 // guarantee that works-core's numbering and ledger hash chain rely on.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -39,12 +41,44 @@ pub struct PgSettings {
     /// The bridge rules in translate.rs (`PROXYDB_PG_TRANSLATE`). The
     /// placeholder rewrite is always on.
     pub translate: bool,
+    /// Read replicas (`PROXYDB_PG_REPLICA_URLS`, §4). Empty: reads use the primary.
+    pub replica_urls: Vec<String>,
+    pub read_pool_max: usize,
+    /// A replica further behind than this is out of rotation.
+    pub max_replica_lag_ms: u64,
+    pub read_routing: ReadRouting,
+}
+
+/// `PROXYDB_PG_READ_ROUTING` (§4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadRouting {
+    /// Every read on the primary: the kill switch.
+    Primary,
+    /// Reads on a replica that has replayed the tenant's last write.
+    Fenced,
+    /// Reads on any healthy replica, fence or not. Tests only.
+    Replica,
+}
+
+impl ReadRouting {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "primary" => Ok(ReadRouting::Primary),
+            "fenced" => Ok(ReadRouting::Fenced),
+            "replica" => Ok(ReadRouting::Replica),
+            other => Err(format!("PROXYDB_PG_READ_ROUTING must be primary, fenced or replica, not {other:?}")),
+        }
+    }
 }
 
 /// Builds the primary pool. Every connection starts in UTC with the
 /// timeouts set, and is reset on its way back into use.
 pub fn primary_pool(s: &PgSettings) -> Result<Pool, String> {
-    let mut cfg = tokio_postgres::Config::from_str(&s.primary_url).map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+    pool_for(&s.primary_url, s.write_pool_max, s)
+}
+
+fn pool_for(url: &str, max: usize, s: &PgSettings) -> Result<Pool, String> {
+    let mut cfg = tokio_postgres::Config::from_str(url).map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
     cfg.options(format!(
         "-c TimeZone=UTC -c statement_timeout={} -c idle_in_transaction_session_timeout={}",
         s.statement_timeout_ms, s.idle_in_transaction_timeout_ms
@@ -58,7 +92,53 @@ pub fn primary_pool(s: &PgSettings) -> Result<Pool, String> {
         // `Lease`'s Drop before it returns to the pool.
         ManagerConfig { recycling_method: RecyclingMethod::Fast },
     );
-    Pool::builder(manager).max_size(s.write_pool_max).build().map_err(|e| format!("{ERR_DB_CONNECT}{e}"))
+    Pool::builder(manager).max_size(max).build().map_err(|e| format!("{ERR_DB_CONNECT}{e}"))
+}
+
+// "0/42AD538" -> its position in the WAL.
+fn parse_lsn(text: &str) -> Option<u64> {
+    let (hi, lo) = text.trim().split_once('/')?;
+    Some((u64::from_str_radix(hi, 16).ok()? << 32) | u64::from_str_radix(lo, 16).ok()?)
+}
+
+// ---------------------------------------------------------
+// Read replicas and the read-your-writes fence (§4)
+// ---------------------------------------------------------
+enum ReadRoute {
+    Done(Result<ResultSet, String>),
+    Primary { refused: bool },
+}
+
+struct Replica {
+    name: String,
+    pool: Pool,
+    replay_lsn: AtomicU64,
+    lag_ms: AtomicU64,
+    up: AtomicBool,
+}
+
+/// Per tenant, the WAL position of its last committed write. A read may go
+/// to a replica only once that replica has replayed past it.
+pub(crate) struct Fences {
+    map: DashMap<String, (u64, Instant)>,
+    // How long a fence matters: after max lag + 1 s, any replica in rotation
+    // has replayed it.
+    horizon: Duration,
+}
+
+impl Fences {
+    fn record(&self, tenant: &str, lsn: u64) {
+        let mut e = self.map.entry(tenant.to_string()).or_insert((0, Instant::now()));
+        e.0 = e.0.max(lsn);
+        e.1 = Instant::now();
+    }
+
+    fn required(&self, tenant: &str) -> u64 {
+        match self.map.get(tenant) {
+            Some(e) if e.1.elapsed() < self.horizon => e.0,
+            _ => 0,
+        }
+    }
 }
 
 pub(crate) struct PostgresEngine {
@@ -66,16 +146,80 @@ pub(crate) struct PostgresEngine {
     translate: bool,
     tenant_concurrency: usize,
     tenant_permits: DashMap<String, Arc<Semaphore>>,
+    replicas: Vec<Arc<Replica>>,
+    routing: ReadRouting,
+    max_lag_ms: u64,
+    fences: Arc<Fences>,
 }
 
 impl PostgresEngine {
-    pub(crate) fn new(pool: Pool, settings: &PgSettings) -> Self {
-        PostgresEngine {
+    pub(crate) fn new(pool: Pool, settings: &PgSettings) -> Result<Self, String> {
+        let mut replicas = Vec::new();
+        for url in &settings.replica_urls {
+            let cfg = tokio_postgres::Config::from_str(url).map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+            let name = format!(
+                "{}:{}",
+                cfg.get_hosts().first().map(|h| format!("{h:?}")).unwrap_or_default(),
+                cfg.get_ports().first().copied().unwrap_or(5432)
+            );
+            replicas.push(Arc::new(Replica {
+                name,
+                pool: pool_for(url, settings.read_pool_max, settings)?,
+                replay_lsn: AtomicU64::new(0),
+                lag_ms: AtomicU64::new(u64::MAX),
+                up: AtomicBool::new(false),
+            }));
+        }
+        let fences = Arc::new(Fences {
+            map: DashMap::new(),
+            horizon: Duration::from_millis(settings.max_replica_lag_ms) + Duration::from_secs(1),
+        });
+        if !replicas.is_empty() {
+            tokio::spawn(poll_replicas(pool.clone(), replicas.clone()));
+        }
+        Ok(PostgresEngine {
             pool,
             translate: settings.translate,
             tenant_concurrency: settings.tenant_concurrency.max(1),
             tenant_permits: DashMap::new(),
+            replicas,
+            routing: settings.read_routing,
+            max_lag_ms: settings.max_replica_lag_ms,
+            fences,
+        })
+    }
+
+    fn fenced(&self) -> bool {
+        !self.replicas.is_empty()
+    }
+
+    // The replica a read for `t` may use, or why it must use the primary.
+    fn pick_replica(&self, t: &TenantRef) -> Result<Arc<Replica>, &'static str> {
+        if self.replicas.is_empty() {
+            return Err("no_replicas");
         }
+        let need = if self.routing == ReadRouting::Fenced { self.fences.required(&t.id) } else { 0 };
+        let mut reason = "down";
+        let mut best: Option<(usize, &Arc<Replica>)> = None;
+        for r in &self.replicas {
+            if !r.up.load(Ordering::Relaxed) {
+                continue;
+            }
+            if r.lag_ms.load(Ordering::Relaxed) > self.max_lag_ms {
+                reason = "lagging";
+                continue;
+            }
+            if r.replay_lsn.load(Ordering::Relaxed) < need {
+                reason = "fenced";
+                continue;
+            }
+            let status = r.pool.status();
+            let busy = status.size.saturating_sub(status.available);
+            if best.is_none_or(|(b, _)| busy < b) {
+                best = Some((busy, r));
+            }
+        }
+        best.map(|(_, r)| r.clone()).ok_or(reason)
     }
 
     // One tenant may hold at most `tenant_concurrency` connections, so a busy
@@ -88,7 +232,7 @@ impl PostgresEngine {
             .clone();
         let permit = sem.acquire_owned().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
         let client = self.pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-        Ok(Lease { client: Some(client), _permit: permit, open: false })
+        Ok(Lease { client: Some(client), _permit: Some(permit), open: false })
     }
 
     fn sql(&self, sql: &str) -> String {
@@ -105,12 +249,71 @@ impl PostgresEngine {
     }
 }
 
+// Every 25 ms: where the primary's WAL is, how far each replica has
+// replayed it, and how long ago that was. A replica that cannot be reached is
+// down until it answers again.
+async fn poll_replicas(primary: Pool, replicas: Vec<Arc<Replica>>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        tick.tick().await;
+        let primary_lsn = match primary.get().await {
+            Ok(c) => c
+                .query_one("SELECT pg_current_wal_lsn()::text", &[])
+                .await
+                .ok()
+                .and_then(|r| parse_lsn(r.get::<_, &str>(0))),
+            Err(_) => None,
+        };
+        for r in &replicas {
+            let probe = async {
+                let c = r.pool.get().await.ok()?;
+                let row = c
+                    .query_one(
+                        "SELECT pg_last_wal_replay_lsn()::text,
+                                COALESCE(extract(epoch FROM now() - pg_last_xact_replay_timestamp()) * 1000, 0)::float8",
+                        &[],
+                    )
+                    .await
+                    .ok()?;
+                Some((parse_lsn(row.get::<_, &str>(0))?, row.get::<_, f64>(1)))
+            };
+            match tokio::time::timeout(Duration::from_secs(1), probe).await {
+                Ok(Some((replay, since_ms))) => {
+                    // Caught up: no lag, however long since the last
+                    // transaction it replayed. Behind: the time since then.
+                    let lag = if primary_lsn.is_some_and(|p| replay >= p) { 0 } else { since_ms.max(0.0) as u64 };
+                    r.replay_lsn.store(replay, Ordering::Relaxed);
+                    r.lag_ms.store(lag, Ordering::Relaxed);
+                    r.up.store(true, Ordering::Relaxed);
+                    metrics::gauge!("proxydb_replica_lag_seconds", "replica" => r.name.clone()).set(lag as f64 / 1000.0);
+                    metrics::gauge!("proxydb_replica_up", "replica" => r.name.clone()).set(1.0);
+                }
+                _ => {
+                    r.up.store(false, Ordering::Relaxed);
+                    metrics::gauge!("proxydb_replica_up", "replica" => r.name.clone()).set(0.0);
+                }
+            }
+        }
+    }
+}
+
 // The statements that point a connection at a tenant, all `LOCAL` to a
 // transaction so they end with it. A write also takes the tenant lock. If any
 // of them fails the transaction is aborted, so a statement sent behind them
 // can never run as anyone but the tenant.
 fn read_prelude(t: &TenantRef) -> String {
     format!("BEGIN; SET LOCAL ROLE \"{0}\"; SET LOCAL search_path TO \"{0}\", proxydb_fn", t.schema)
+}
+
+// For SQL that looks like a read. READ ONLY makes Postgres enforce it, so
+// committing in the background is safe; a statement that writes after all
+// (`WITH w AS (INSERT …) SELECT …`) is refused, and run again as a write.
+fn read_only_prelude(t: &TenantRef) -> String {
+    format!("BEGIN READ ONLY; SET LOCAL ROLE \"{0}\"; SET LOCAL search_path TO \"{0}\", proxydb_fn", t.schema)
+}
+
+fn is_read_only_refusal(e: &str) -> bool {
+    e.contains("read-only transaction")
 }
 
 fn write_prelude(t: &TenantRef) -> String {
@@ -161,7 +364,7 @@ async fn pipelined<T>(
 // outlives the request.
 pub(crate) struct Lease {
     client: Option<Object>,
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
     open: bool,
 }
 
@@ -181,6 +384,25 @@ impl Lease {
         let result = self.client().batch_execute(sql).await.map_err(|e| pg_err(prefix, e));
         self.open = false;
         result
+    }
+
+    // COMMIT, and with replicas, record where the tenant's last write is in
+    // the WAL, in the same round trip (§4).
+    async fn commit(&mut self, fences: Option<&Fences>, tenant: &str) -> Result<(), String> {
+        let Some(fences) = fences else {
+            return self.end("COMMIT", ERR_TX_COMMIT).await;
+        };
+        let result = self.client().simple_query("COMMIT; SELECT pg_current_wal_lsn()::text").await;
+        self.open = false;
+        let messages = result.map_err(|e| pg_err(ERR_TX_COMMIT, e))?;
+        for m in messages {
+            if let tokio_postgres::SimpleQueryMessage::Row(row) = m {
+                if let Some(lsn) = row.get(0).and_then(parse_lsn) {
+                    fences.record(tenant, lsn);
+                }
+            }
+        }
+        Ok(())
     }
 
     // Finishes the transaction without making the caller wait for it: for
@@ -497,15 +719,86 @@ async fn rollback_quietly(client: &Object) {
 }
 
 impl PostgresEngine {
+    fn fences(&self) -> Option<&Fences> {
+        self.fenced().then_some(&*self.fences)
+    }
+
+    // A read on a replica. `Primary` when it must not or could not run there:
+    // `refused` when a replica tried and failed, which for a statement that
+    // passed the keyword check means it writes (a `WITH … INSERT`).
+    async fn query_replica(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> ReadRoute {
+        if self.routing == ReadRouting::Primary || !reads_only(sql) {
+            metrics::counter!("proxydb_read_route_total", "target" => "primary", "reason" => if self.routing == ReadRouting::Primary { "routing" } else { "non_select" }).increment(1);
+            return ReadRoute::Primary { refused: false };
+        }
+        let replica = match self.pick_replica(t) {
+            Ok(r) => r,
+            Err(reason) => {
+                metrics::counter!("proxydb_read_route_total", "target" => "primary", "reason" => reason).increment(1);
+                return ReadRoute::Primary { refused: false };
+            }
+        };
+        let client = match replica.pool.get().await {
+            Ok(c) => c,
+            Err(_) => {
+                replica.up.store(false, Ordering::Relaxed);
+                metrics::counter!("proxydb_read_fallback_total").increment(1);
+                return ReadRoute::Primary { refused: false };
+            }
+        };
+        let mut lease = Lease { client: Some(client), _permit: None, open: false };
+        let c = lease.opening();
+        let result = pipelined(c, &read_prelude(t), run_query(c, sql, params)).await;
+        match result {
+            Ok(rs) => {
+                lease.end_in_background("COMMIT");
+                metrics::counter!("proxydb_read_route_total", "target" => "replica", "reason" => "fresh").increment(1);
+                ReadRoute::Done(Ok(rs))
+            }
+            Err(e) if e == RETRY_TYPED => {
+                lease.end_in_background("ROLLBACK");
+                ReadRoute::Done(Err(e))
+            }
+            Err(_) => {
+                lease.end_in_background("ROLLBACK");
+                // A read-only refusal (25006) or a replica problem: the
+                // primary answers instead. A plain SQL error is the
+                // statement's own and fails there too, cheaply.
+                metrics::counter!("proxydb_read_fallback_total").increment(1);
+                ReadRoute::Primary { refused: true }
+            }
+        }
+    }
+
     async fn query_once(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
-        let mut lease = self.checkout(t).await?;
         let sql = self.sql(sql);
+        let refused = match self.query_replica(t, &sql, params).await {
+            ReadRoute::Done(result) => return result,
+            ReadRoute::Primary { refused } => refused,
+        };
+        if reads_only(&sql) && !refused {
+            let mut lease = self.checkout(t).await?;
+            let client = lease.opening();
+            match pipelined(client, &read_only_prelude(t), run_query(client, &sql, params)).await {
+                // A read's result is in hand: finish without waiting.
+                Ok(rs) => {
+                    lease.end_in_background("COMMIT");
+                    return Ok(rs);
+                }
+                Err(e) if is_read_only_refusal(&e) => lease.end_in_background("ROLLBACK"),
+                Err(e) => {
+                    lease.end_in_background("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        }
+        // Writes, or what turned out to write: commit before answering, and
+        // fence the tenant.
+        let mut lease = self.checkout(t).await?;
         let client = lease.opening();
         let result = pipelined(client, &read_prelude(t), run_query(client, &sql, params)).await;
         match &result {
-            // A read's result is in hand: finish without waiting.
-            Ok(_) if reads_only(&sql) => lease.end_in_background("COMMIT"),
-            Ok(_) => lease.end("COMMIT", ERR_TX_COMMIT).await?,
+            Ok(_) => lease.commit(self.fences(), &t.id).await?,
             Err(_) => lease.end_in_background("ROLLBACK"),
         }
         result
@@ -517,7 +810,7 @@ impl PostgresEngine {
         let client = lease.opening();
         match pipelined(client, &write_prelude(t), run_execute(client, &sql, params)).await {
             Ok(r) => {
-                lease.end("COMMIT", ERR_TX_COMMIT).await?;
+                lease.commit(self.fences(), &t.id).await?;
                 Ok(r)
             }
             Err(e) => {
@@ -544,7 +837,7 @@ impl PostgresEngine {
                 }
             }
         }
-        if let Err(e) = lease.end("COMMIT", ERR_TX_COMMIT).await {
+        if let Err(e) = lease.commit(self.fences(), &t.id).await {
             tracing::error!(error = %e, "batch commit failed after all statements succeeded");
             return Err(e);
         }
@@ -573,7 +866,7 @@ impl Engine for PostgresEngine {
         lease.opening().batch_execute(&write_prelude(t)).await.map_err(|e| pg_err(ERR_TX_BEGIN, e))?;
         let body = if self.translate { translate::bridge_script(sql) } else { sql.to_string() };
         match lease.client().batch_execute(&body).await {
-            Ok(()) => lease.end("COMMIT", ERR_TX_COMMIT).await,
+            Ok(()) => lease.commit(self.fences(), &t.id).await,
             Err(e) => {
                 let _ = lease.end("ROLLBACK", ERR_TX_ROLLBACK).await;
                 Err(pg_err(ERR_SQL, e))
@@ -587,7 +880,12 @@ impl Engine for PostgresEngine {
         // SQLite, instead of aborting the whole transaction.
         let prelude = format!("{}; SAVEPOINT proxydb_stmt", write_prelude(t));
         lease.opening().batch_execute(&prelude).await.map_err(|e| pg_err(ERR_TX_BEGIN, e))?;
-        Ok(Box::new(PgTx { lease, translate: self.translate }))
+        Ok(Box::new(PgTx {
+            lease,
+            translate: self.translate,
+            fences: self.fenced().then(|| self.fences.clone()),
+            tenant: t.id.clone(),
+        }))
     }
 }
 
@@ -596,6 +894,8 @@ pub(crate) struct PgTx {
     // the lease rolls the transaction back, releasing the tenant lock.
     lease: Lease,
     translate: bool,
+    fences: Option<Arc<Fences>>,
+    tenant: String,
 }
 
 impl PgTx {
@@ -634,7 +934,7 @@ impl EngineTx for PgTx {
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), String> {
-        let result = self.lease.end("COMMIT", ERR_TX_COMMIT).await;
+        let result = self.lease.commit(self.fences.as_deref(), &self.tenant).await;
         if result.is_err() {
             let _ = self.lease.end("ROLLBACK", ERR_TX_ROLLBACK).await;
         }

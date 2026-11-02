@@ -240,7 +240,7 @@ pub fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
 }
 
 #[cfg(feature = "server")]
-pub use engine::postgres::PgSettings;
+pub use engine::postgres::{PgSettings, ReadRouting};
 #[cfg(feature = "server")]
 pub use registry::UnknownTenant;
 #[cfg(feature = "server")]

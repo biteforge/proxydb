@@ -95,7 +95,7 @@ impl ProxyServer {
         drop(client);
         Ok(ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
-            postgres: Some(Arc::new(PostgresEngine::new(pool.clone(), &settings))),
+            postgres: Some(Arc::new(PostgresEngine::new(pool.clone(), &settings)?)),
             registry: Arc::new(Registry::with_postgres(pool, data_dir, unknown)),
             tx_sessions: Arc::new(DashMap::new()),
         })

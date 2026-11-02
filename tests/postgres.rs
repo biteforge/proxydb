@@ -44,6 +44,10 @@ fn settings(url: String, translate: bool) -> PgSettings {
         statement_timeout_ms: 30_000,
         idle_in_transaction_timeout_ms: 35_000,
         translate,
+        replica_urls: vec![],
+        read_pool_max: 4,
+        max_replica_lag_ms: 2000,
+        read_routing: proxydb::ReadRouting::Fenced,
     }
 }
 
