@@ -1133,9 +1133,19 @@ follow-up on the seven fractional `INTEGER` columns.
   - with the replica down, reads fall back to the primary;
   - a write through `execute_query` (`INSERT … RETURNING`, and a `WITH` that writes) never lands on the replica;
   - a read slower than the replica timeout is answered by the primary, and the replica rests, then returns.
-- [ ] ~~works-server `cargo test --workspace` against a stack that has a replica~~ — replaced: works-server's suite runs on an in-memory SQLite and never reaches proxydb, so it could not exercise a replica. Instead, **works-core's whole suite on Postgres with every eligible read sent to the replica** (`WORKS_TEST_PG_REPLICA_URL`): 2,211 tests that write and read back at once. *(running)*
+- [x] ~~works-server `cargo test --workspace` against a stack that has a replica~~ — replaced: works-server's suite runs on an in-memory SQLite and never reaches proxydb, so it could not exercise a replica. Instead, **works-core's whole suite on Postgres with every eligible read sent to the replica** (`WORKS_TEST_PG_REPLICA_URL`, works-core `f11d460`): 2,211 tests that write and read back at once. Four runs:
 
-**Done when** the replica tests pass (done) and the Phase 3 performance targets hold (to measure).
+  | Run | Passed | What it found |
+  |---|---|---|
+  | 1 | 2,149 | 59 RPC deadlines: proxydb waited on a saturated replica without limit → replica time-boxes |
+  | 2 | 2,164 | the replica broke for good (WAL recycled before replay) → replication slot with a cap; deadlines still there, so not the replica path |
+  | 3 (test clusters' `fsync`/`synchronous_commit` off) | 2,190 | deadlines 45 → 12, so the shared OrbStack disk was the stall; and **real stale reads** (a purchase order, a deposit, a bidder "not found" right after creation) → the fence was reading the *written* WAL position, which under asynchronous commit precedes the commit record. Fixed to the *insert* position, with a regression test that fails 3/3 without the fix |
+  | 4 | **2,208** | no stale read. Left: two RPC deadlines (the shared disk), and one billing entitlement read (`settling_a_checkout_grants_once_and_only_what_was_bought`) that did not reproduce in 25 isolated runs with the replica. Its query compares `ends_at`/`expires_at` with the current time, so load-sensitive timing is as likely as staleness. **Recorded as unexplained, not dismissed** |
+- [x] Performance, release build, `tests/replica.rs`'s `bench_point_read_on_the_replica_against_the_primary` (three runs): point-read p95 **0.30–0.34 ms on the replica, 0.25–0.32 ms on the primary**. The same machine and no competing load, so a replica adds capacity, not speed. The plan's "no worse than SQLite on a replica" cannot be met by any networked read (as Phase 1 found for writes); against Phase 1's read budget, SQLite + 2 ms, it holds with room
+
+**Done when** the replica tests pass and the performance targets hold. **Phase 3 is done**, with the one billing read above left open.
+
+**For the next proxydb bump in a provider:** works-core now pins proxydb `166c294` for its tests, and the five providers pin `52ea1ed`. Production builds do not pull works-core's proxydb (it is optional, test-support only), but each provider's pin moves to works-core's the next time it updates works-core, and before Phase 5.
 
 ### Phase 4: provisioning and migration tooling
 - [ ] works-server calls `provision_tenant` during registration, then `PROXYDB_PG_AUTO_PROVISION=false`
