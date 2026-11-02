@@ -115,30 +115,230 @@ pub(crate) fn placeholders(sql: &str) -> String {
     out
 }
 
-/// The bridge rules. Each returns the rewritten SQL and the names of the
-/// rules that fired, for the metric.
-pub(crate) fn bridge(sql: &str) -> (String, Vec<&'static str>) {
-    let mut fired = Vec::new();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut insert_or_ignore = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tok<'a> {
+    Word(&'a str),
+    Space(&'a str),
+    Punct(&'a str),
+    // A literal, quoted identifier or comment: emitted as it is.
+    Opaque(&'a str),
+}
+
+fn tokens(sql: &str) -> Vec<Tok<'_>> {
+    let mut out = Vec::new();
     for (kind, text) in spans(sql) {
         if kind == Kind::Opaque {
-            out.push_str(text);
+            out.push(Tok::Opaque(text));
             continue;
         }
-        let mut t = text.to_string();
-        if let Some(r) = replace_words(&t, &["IFNULL", "("], "COALESCE(") {
-            t = r;
-            fired.push("ifnull");
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let start = i;
+            let c = b[i];
+            if is_word(c) {
+                while i < b.len() && is_word(b[i]) {
+                    i += 1;
+                }
+                out.push(Tok::Word(&text[start..i]));
+            } else if c.is_ascii_whitespace() {
+                while i < b.len() && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                out.push(Tok::Space(&text[start..i]));
+            } else {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+                out.push(Tok::Punct(&text[start..i]));
+            }
         }
-        if let Some(r) = replace_words(&t, &["INSERT", "OR", "IGNORE", "INTO"], "INSERT INTO") {
-            t = r;
-            insert_or_ignore = true;
-            fired.push("insert_or_ignore");
-        }
-        out.push_str(&t);
     }
-    // Once per statement, however many spans a rule fired in.
+    out
+}
+
+// Index of the next token that is not whitespace.
+fn next_solid(t: &[Tok], from: usize) -> Option<usize> {
+    (from..t.len()).find(|&k| !matches!(t[k], Tok::Space(_)))
+}
+
+fn prev_solid<'a>(t: &[Tok<'a>], before: usize) -> Option<Tok<'a>> {
+    (0..before).rev().map(|k| t[k]).find(|x| !matches!(x, Tok::Space(_)))
+}
+
+// The index of the `)` closing the `(` at `open`.
+fn closing(t: &[Tok], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, tok) in t.iter().enumerate().skip(open) {
+        match tok {
+            Tok::Punct("(") => depth += 1,
+            Tok::Punct(")") => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_kw(tok: Tok, kw: &str) -> bool {
+    matches!(tok, Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+}
+
+/// SQLite's scalar functions that proxydb_fn reimplements (sql/sqlite_compat.sql).
+/// Calls are schema-qualified: Postgres reads `date('…')` with one literal as
+/// a cast to its own `date` type, before looking for a function.
+const QUALIFIED: &[&str] = &["date", "datetime", "time", "julianday", "strftime", "unixepoch"];
+
+fn rewrite(t: &[Tok], fired: &mut Vec<&'static str>, insert_or_ignore: &mut bool) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < t.len() {
+        let tok = t[i];
+        let Tok::Word(w) = tok else {
+            out.push_str(match tok {
+                Tok::Space(s) | Tok::Punct(s) | Tok::Opaque(s) => s,
+                Tok::Word(_) => unreachable!(),
+            });
+            i += 1;
+            continue;
+        };
+        let lw = w.to_ascii_lowercase();
+        let after_dot = matches!(prev_solid(t, i), Some(Tok::Punct(".")));
+        let call_open = next_solid(t, i + 1).filter(|&k| t[k] == Tok::Punct("("));
+
+        // INSERT OR IGNORE INTO -> INSERT INTO … ON CONFLICT DO NOTHING
+        if lw == "insert" {
+            if let Some(o) = next_solid(t, i + 1).filter(|&k| is_kw(t[k], "or")) {
+                if let Some(g) = next_solid(t, o + 1).filter(|&k| is_kw(t[k], "ignore")) {
+                    out.push_str(w);
+                    i = g + 1;
+                    *insert_or_ignore = true;
+                    fired.push("insert_or_ignore");
+                    continue;
+                }
+            }
+        }
+        // strftime('%s', …) is epoch seconds, which SQLite uses as a number
+        // (subtracted, compared); unixepoch(…) is that number as a bigint.
+        if !after_dot && lw == "strftime" {
+            if let Some(open) = call_open {
+                let fmt = next_solid(t, open + 1);
+                let comma = fmt.and_then(|f| next_solid(t, f + 1));
+                if let (Some(f), Some(c)) = (fmt, comma) {
+                    if t[f] == Tok::Opaque("'%s'") && t[c] == Tok::Punct(",") {
+                        out.push_str("proxydb_fn.unixepoch(");
+                        fired.push("strftime_epoch");
+                        i = c + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if !after_dot && call_open.is_some() && QUALIFIED.contains(&lw.as_str()) {
+            out.push_str("proxydb_fn.");
+            out.push_str(w);
+            fired.push("qualify_function");
+            i += 1;
+            continue;
+        }
+        if !after_dot && call_open.is_none() && lw == "current_timestamp" {
+            // Postgres's current_timestamp is a timestamptz whose text is not
+            // SQLite's 'YYYY-MM-DD HH:MM:SS'.
+            out.push_str("proxydb_fn.proxydb_now_text()");
+            fired.push("current_timestamp");
+            i += 1;
+            continue;
+        }
+        if !after_dot && call_open.is_none() && lw == "current_date" {
+            out.push_str("proxydb_fn.date('now')");
+            fired.push("current_timestamp");
+            i += 1;
+            continue;
+        }
+        // SQLite's `a IS b` compares any two values, NULL as a value;
+        // Postgres's IS takes only NULL/TRUE/FALSE/UNKNOWN.
+        if lw == "is" {
+            let mut k = next_solid(t, i + 1);
+            let negated = k.is_some_and(|k| is_kw(t[k], "not"));
+            if negated {
+                k = next_solid(t, k.unwrap() + 1);
+            }
+            let keeps = k.is_none_or(|k| {
+                ["null", "true", "false", "unknown", "distinct", "of", "json", "document", "normalized"]
+                    .iter()
+                    .any(|kw| is_kw(t[k], kw))
+            });
+            if !keeps {
+                out.push_str(if negated { "IS DISTINCT FROM" } else { "IS NOT DISTINCT FROM" });
+                fired.push("is_comparison");
+                i = k.unwrap();
+                // Keep the space before the operand.
+                if let Some(Tok::Space(sp)) = t.get(i - 1) {
+                    out.push_str(sp);
+                }
+                continue;
+            }
+        }
+        if lw == "cast" {
+            if let Some(open) = call_open {
+                if let Some(close) = closing(t, open) {
+                    // The last `AS` at the top level of the parentheses.
+                    let mut depth = 0;
+                    let mut as_at = None;
+                    for k in open + 1..close {
+                        match t[k] {
+                            Tok::Punct("(") => depth += 1,
+                            Tok::Punct(")") => depth -= 1,
+                            x if depth == 0 && is_kw(x, "as") => as_at = Some(k),
+                            _ => {}
+                        }
+                    }
+                    if let Some(as_at) = as_at {
+                        let expr = rewrite(&t[open + 1..as_at], fired, insert_or_ignore);
+                        let expr = expr.trim();
+                        let ty: String = t[as_at + 1..close]
+                            .iter()
+                            .map(|x| match x {
+                                Tok::Word(s) | Tok::Space(s) | Tok::Punct(s) | Tok::Opaque(s) => *s,
+                            })
+                            .collect();
+                        let base = ty.trim().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+                        match base.as_str() {
+                            // SQLite truncates (and reads text's leading integer);
+                            // Postgres would round.
+                            "integer" | "int" | "bigint" => {
+                                out.push_str(&format!("proxydb_fn.sqlite_int({expr})"));
+                                fired.push("cast_integer");
+                            }
+                            // Postgres's REAL is a 4-byte float.
+                            "real" | "float" | "double" => {
+                                out.push_str(&format!("CAST({expr} AS double precision)"));
+                                fired.push("cast_real");
+                            }
+                            _ => out.push_str(&format!("CAST({expr} AS{ty})")),
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(w);
+        i += 1;
+    }
+    out
+}
+
+/// The bridge rules. Returns the rewritten SQL and the names of the rules
+/// that fired, once each, for the metric.
+pub(crate) fn bridge(sql: &str) -> (String, Vec<&'static str>) {
+    let t = tokens(sql);
+    let mut fired = Vec::new();
+    let mut insert_or_ignore = false;
+    let mut out = rewrite(&t, &mut fired, &mut insert_or_ignore);
+    fired.sort_unstable();
     fired.dedup();
     if insert_or_ignore {
         // `ON CONFLICT DO NOTHING` goes at the end of the statement, before
@@ -177,50 +377,6 @@ pub(crate) fn bridge_script(sql: &str) -> String {
         .join(";\n")
 }
 
-// Replaces every occurrence of the word sequence `words` (case-insensitive,
-// any whitespace between words, whole words only) with `with`. `None` when
-// nothing matched.
-fn replace_words(text: &str, words: &[&str], with: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut i = 0;
-    let mut hit = false;
-    'scan: while i < text.len() {
-        let at_word_start = i == 0 || !is_word(text.as_bytes()[i - 1]);
-        if at_word_start {
-            let mut j = i;
-            for (k, w) in words.iter().enumerate() {
-                if k > 0 {
-                    let ws = text[j..].len() - text[j..].trim_start().len();
-                    if ws == 0 && is_word(w.as_bytes()[0]) {
-                        out.push_str(&text[i..i + 1]);
-                        i += 1;
-                        continue 'scan;
-                    }
-                    j += ws;
-                }
-                let wl = w.to_ascii_lowercase();
-                let ends_word = !is_word(wl.as_bytes()[wl.len() - 1]) || text.as_bytes().get(j + wl.len()).is_none_or(|c| !is_word(*c));
-                if !lower[j..].starts_with(&wl) || !ends_word {
-                    let next = text[i..].chars().next().map_or(1, char::len_utf8);
-                    out.push_str(&text[i..i + next]);
-                    i += next;
-                    continue 'scan;
-                }
-                j += wl.len();
-            }
-            out.push_str(with);
-            i = j;
-            hit = true;
-        } else {
-            let next = text[i..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(&text[i..i + next]);
-            i += next;
-        }
-    }
-    hit.then_some(out)
-}
-
 fn is_word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
@@ -250,10 +406,35 @@ mod tests {
     }
 
     #[test]
-    fn ifnull_becomes_coalesce_outside_literals() {
-        let (sql, fired) = bridge("SELECT IFNULL(a, 0), 'IFNULL(x)', ifnull (b,1) FROM t");
-        assert_eq!(sql, "SELECT COALESCE(a, 0), 'IFNULL(x)', COALESCE(b,1) FROM t");
-        assert_eq!(fired, vec!["ifnull"]);
+    fn sqlite_functions_are_qualified_outside_literals() {
+        let (sql, fired) = bridge("SELECT date('now', '-7 days'), 'date(x)', t.date, julianday (d) FROM t WHERE date >= date(?)");
+        assert_eq!(
+            sql,
+            "SELECT proxydb_fn.date('now', '-7 days'), 'date(x)', t.date, proxydb_fn.julianday (d) FROM t WHERE date >= proxydb_fn.date(?)"
+        );
+        assert_eq!(fired, vec!["qualify_function"]);
+    }
+
+    #[test]
+    fn current_timestamp_reads_as_sqlite_text() {
+        let (sql, _) = bridge("UPDATE t SET updated_at = CURRENT_TIMESTAMP, d = current_date WHERE x = 'current_timestamp'");
+        assert_eq!(
+            sql,
+            "UPDATE t SET updated_at = proxydb_fn.proxydb_now_text(), d = proxydb_fn.date('now') WHERE x = 'current_timestamp'"
+        );
+    }
+
+    #[test]
+    fn casts_truncate_like_sqlite_and_real_is_a_double() {
+        let (sql, fired) = bridge("SELECT CAST((julianday(a) - julianday('now')) * 1440 + 0.999 AS INTEGER), CAST(x AS REAL), CAST(y AS TEXT)");
+        assert_eq!(
+            sql,
+            "SELECT proxydb_fn.sqlite_int((proxydb_fn.julianday(a) - proxydb_fn.julianday('now')) * 1440 + 0.999), CAST(x AS double precision), CAST(y AS TEXT)"
+        );
+        assert_eq!(fired, vec!["cast_integer", "cast_real", "qualify_function"]);
+        // Nested, and an AS inside a subquery does not confuse it.
+        let (sql, _) = bridge("SELECT CAST(CAST(s AS REAL) AS INT), CAST((SELECT v AS w FROM t) AS INTEGER)");
+        assert_eq!(sql, "SELECT proxydb_fn.sqlite_int(CAST(s AS double precision)), proxydb_fn.sqlite_int((SELECT v AS w FROM t))");
     }
 
     #[test]
@@ -264,9 +445,25 @@ mod tests {
     }
 
     #[test]
+    fn is_compares_values_as_sqlite_does() {
+        let (sql, fired) = bridge("SELECT 1 FROM t WHERE a IS ? AND b IS NOT c AND d IS NULL AND e IS NOT NULL AND f IS TRUE");
+        assert_eq!(
+            sql,
+            "SELECT 1 FROM t WHERE a IS NOT DISTINCT FROM ? AND b IS DISTINCT FROM c AND d IS NULL AND e IS NOT NULL AND f IS TRUE"
+        );
+        assert_eq!(fired, vec!["is_comparison"]);
+    }
+
+    #[test]
+    fn epoch_strftime_is_a_number() {
+        let (sql, _) = bridge("SELECT (strftime('%s', 'now') - strftime('%s', last_seen_at)) <= ?, strftime('%Y', d)");
+        assert_eq!(sql, "SELECT (proxydb_fn.unixepoch( 'now') - proxydb_fn.unixepoch( last_seen_at)) <= ?, proxydb_fn.strftime('%Y', d)");
+    }
+
+    #[test]
     fn whole_words_only() {
-        let (sql, fired) = bridge("SELECT myifnull(a) FROM insert_or_ignore_log");
-        assert_eq!(sql, "SELECT myifnull(a) FROM insert_or_ignore_log");
+        let (sql, fired) = bridge("SELECT mydate(a), date_col FROM insert_or_ignore_log");
+        assert_eq!(sql, "SELECT mydate(a), date_col FROM insert_or_ignore_log");
         assert!(fired.is_empty());
     }
 }

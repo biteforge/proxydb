@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::engine::postgres::{primary_pool, PgSettings, PostgresEngine};
 use crate::engine::sqlite::SqliteEngine;
 use crate::engine::{Engine, EngineTx};
-use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL};
+use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL, SQLITE_COMPAT_SQL};
 use crate::util::now_millis;
 use crate::{
     validate_tenant_id, BatchResult, DatabaseProxy, DatabaseProxyRequest, DatabaseProxyResponse, ExecuteResult,
@@ -88,6 +88,10 @@ impl ProxyServer {
             .batch_execute(BOOTSTRAP_SQL)
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}bootstrapping the registry: {e}"))?;
+        client
+            .batch_execute(SQLITE_COMPAT_SQL)
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}creating the SQLite functions: {e}"))?;
         drop(client);
         Ok(ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),

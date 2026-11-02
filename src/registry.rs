@@ -106,6 +106,10 @@ CREATE OR REPLACE FUNCTION proxydb_fn.proxydb_now_text() RETURNS text
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 ";
 
+/// SQLite's scalar functions on Postgres, in `proxydb_fn` (§5). Created with
+/// the registry at boot, after BOOTSTRAP_SQL.
+pub(crate) const SQLITE_COMPAT_SQL: &str = include_str!("sql/sqlite_compat.sql");
+
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Registry {

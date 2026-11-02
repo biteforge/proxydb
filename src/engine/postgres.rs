@@ -209,8 +209,31 @@ impl Drop for Lease {
 
 fn pg_err(prefix: &str, e: tokio_postgres::Error) -> String {
     match e.as_db_error() {
-        Some(db) => format!("{prefix}{}", db.message()),
+        Some(db) => format!("{prefix}{}", sqlite_wording(db).unwrap_or_else(|| db.message().to_string())),
         None => format!("{prefix}{e}"),
+    }
+}
+
+// A constraint violation in SQLite's words. works-core recognises a
+// duplicate by "UNIQUE" in the message (and a posting key by the column
+// name), so the wording is part of proxydb's error API, like the ERR_
+// prefixes. Postgres's structured fields carry what SQLite's text says.
+fn sqlite_wording(db: &tokio_postgres::error::DbError) -> Option<String> {
+    let table = db.table().unwrap_or_default();
+    match db.code().code() {
+        "23505" => {
+            // DETAIL: Key (a, b)=(1, 2) already exists.
+            let cols = db
+                .detail()
+                .and_then(|d| d.strip_prefix("Key ("))
+                .and_then(|d| d.split_once(")="))
+                .map(|(cols, _)| cols.split(", ").map(|c| format!("{table}.{c}")).collect::<Vec<_>>().join(", "))
+                .unwrap_or_else(|| db.constraint().unwrap_or_default().to_string());
+            Some(format!("UNIQUE constraint failed: {cols}"))
+        }
+        "23502" => Some(format!("NOT NULL constraint failed: {table}.{}", db.column().unwrap_or_default())),
+        "23514" => Some(format!("CHECK constraint failed: {}", db.constraint().unwrap_or_default())),
+        _ => None,
     }
 }
 

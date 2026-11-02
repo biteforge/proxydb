@@ -367,3 +367,17 @@ async fn bench_point_read_and_write_against_sqlite() {
     println!("postgres {pr:6.3}  {pw:6.3}");
     println!("delta    {:+6.3}  {:+6.3}", pr - sr, pw - sw);
 }
+
+#[tokio::test]
+async fn constraint_violations_read_as_sqlite_words_them() {
+    let h = harness().await;
+    let t = h.tenant("cv").await;
+    h.script(&t, "CREATE TABLE c (id text PRIMARY KEY, code text NOT NULL UNIQUE, n bigint CHECK (n > 0));").await;
+    h.exec(&t, "INSERT INTO c VALUES ('1', 'A', 1)", vec![]).await.unwrap();
+    let dup = h.exec(&t, "INSERT INTO c VALUES ('2', 'A', 1)", vec![]).await.unwrap_err();
+    assert_eq!(dup, format!("{}UNIQUE constraint failed: c.code", proxydb::ERR_SQL));
+    let null = h.exec(&t, "INSERT INTO c VALUES ('3', NULL, 1)", vec![]).await.unwrap_err();
+    assert_eq!(null, format!("{}NOT NULL constraint failed: c.code", proxydb::ERR_SQL));
+    let check = h.exec(&t, "INSERT INTO c VALUES ('4', 'B', 0)", vec![]).await.unwrap_err();
+    assert!(check.starts_with(&format!("{}CHECK constraint failed: ", proxydb::ERR_SQL)), "{check}");
+}
