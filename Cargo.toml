@@ -42,6 +42,7 @@ metrics = { version = "0.24.6", optional = true }
 # would otherwise pull in a second TLS stack).
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, optional = true }
 uuid = { version = "1.23.4", features = ["v4"], optional = true }
+async-trait = { version = "0.1", optional = true }
 
 [features]
 default = ["server"]
@@ -55,6 +56,7 @@ server = [
     "dep:metrics",
     "dep:metrics-exporter-prometheus",
     "dep:uuid",
+    "dep:async-trait",
 ]
 
 [[bin]]

@@ -1,0 +1,36 @@
+// ---------------------------------------------------------
+// Storage engines (docs/plan/postgres.md §3)
+// ---------------------------------------------------------
+// `ProxyServer` owns everything that does not depend on where a tenant's
+// rows live — validation, transaction sessions, the idle sweeps, metrics,
+// the `ERR_*` prefixes — and hands each statement to the tenant's engine.
+// An engine owns only the database side: opening connections, running SQL,
+// and mapping engine values to and from `ProxyValue`.
+
+use async_trait::async_trait;
+
+use crate::{BatchResult, ExecuteResult, ProxyValue, ResultSet};
+
+pub(crate) mod sqlite;
+
+#[async_trait]
+pub(crate) trait Engine: Send + Sync {
+    async fn query(&self, tenant_id: &str, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String>;
+    async fn execute(&self, tenant_id: &str, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String>;
+    // All-or-nothing: either every statement ran and the batch committed, or
+    // nothing did. The statement count limit is checked by the caller.
+    async fn batch(&self, tenant_id: &str, statements: &[(String, Vec<ProxyValue>)]) -> Result<BatchResult, String>;
+    async fn script(&self, tenant_id: &str, sql: &str) -> Result<(), String>;
+    // Opens an interactive transaction that excludes every other write to the
+    // tenant until it is committed or rolled back (SQLite's BEGIN IMMEDIATE,
+    // Postgres's tenant advisory lock — §7).
+    async fn begin(&self, tenant_id: &str) -> Result<Box<dyn EngineTx>, String>;
+}
+
+#[async_trait]
+pub(crate) trait EngineTx: Send {
+    async fn query(&self, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String>;
+    async fn execute(&self, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String>;
+    async fn commit(self: Box<Self>) -> Result<(), String>;
+    async fn rollback(self: Box<Self>) -> Result<(), String>;
+}

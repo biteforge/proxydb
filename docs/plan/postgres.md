@@ -1005,9 +1005,9 @@ Postgres. They gate Phases 1, 3 and 5:
   week before the move. A regression over 25% pauses the rollout.
 
 ### Phase 0: engine seam (proxydb only, no behaviour change)
-- [ ] Split `lib.rs` into `server/`, `engine/sqlite.rs` and `registry.rs` (a stub with SQLite only), as in §3
-- [ ] Rewrite proxydb's stale `CLAUDE.md`. It still says "single file, no lib, port 8000, no TLS"; the code has a lib, mTLS and port 8443
-- [ ] `cargo test` green; works-core `--features test-support --test proxydb_backend` green against the new rev
+- [x] Split `lib.rs` into `server/`, `engine/sqlite.rs` and `registry.rs` (a stub with SQLite only), as in §3
+- [x] Rewrite proxydb's stale `CLAUDE.md`. It still said "single file, no lib, port 8000, no TLS"; the code has a lib, mTLS and port 8443. `AGENTS.md`, equally stale, now points to it
+- [x] `cargo test` green (37/37); works-core `--features test-support --test proxydb_backend` green against the new rev (3/3). That test had stopped compiling when `run_place_order` changed signature; fixed in works-core
 
 **Done when** the SQLite engine sits behind `Engine`, and every existing test passes unchanged against the new rev.
 
