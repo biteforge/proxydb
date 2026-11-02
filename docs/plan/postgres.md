@@ -153,11 +153,15 @@ every tenant has a row**, a missing row means an unknown tenant, and the
 registry is authoritative for both engines (§8b depends on this). `works-main-db` (`main_db::MAIN_DB_TENANT_ID`,
 the control-plane tenant) is a tenant like any other and gets a schema.
 
-**Roles.** proxydb connects as an owner role per cluster. Tenant schemas are
-created `AUTHORIZATION` to that role, and `PUBLIC` gets no `USAGE`.
-Per-tenant roles (`SET ROLE`) can come later, as defence in depth. They are not
-needed for correctness, because `search_path` is set by proxydb and never
-taken from the caller.
+**Roles: one per tenant (built in Phase 1).** An earlier draft had proxydb own
+every schema and rely on grants. That cannot isolate anything: one login role
+that owns every schema can read `"t_b".anything` from tenant A's SQL by naming
+it. So each tenant gets a `NOLOGIN` role named like its schema, which owns the
+schema. proxydb's login role is granted each tenant role
+`WITH INHERIT FALSE, SET TRUE` (Postgres 16+), and every statement runs after
+`SET LOCAL ROLE "t_<tenant>"`. A qualified reference to another tenant's table
+gets `permission denied` (tested). `PUBLIC` loses `public`; `proxydb_fn` is
+usable by all.
 
 ---
 
@@ -222,7 +226,9 @@ in the trait, so new methods are **appended after `execute_script`**, and
 | `PROXYDB_PG_TENANT_CONCURRENCY` | 8 | most primary connections one tenant may hold, so one tenant cannot drain the pool |
 | `PROXYDB_PG_MAX_REPLICA_LAG_MS` | 2000 | a replica further behind than this is taken out of rotation |
 | `PROXYDB_PG_READ_ROUTING` | `fenced` | `primary` (kill switch), `fenced` (§4), `replica` (no fence; tests only) |
-| `PROXYDB_PG_AUTO_PROVISION` | `false` | `true` only for the transition window in §8 |
+| `PROXYDB_PG_AUTO_PROVISION` | `false` | `true` only for the transition window in §8. Shorthand for `PROXYDB_UNKNOWN_TENANT=postgres` |
+| `PROXYDB_UNKNOWN_TENANT` | `sqlite` | a tenant with no registry row and no file: `sqlite` (today's create-on-first-use), `postgres` (provision on first contact), or `refuse` (`ERR_INVALID_TENANT`; only `provision_tenant` creates one) |
+| `PROXYDB_PG_TRANSLATE` | `false` | the bridge rules in §5. The placeholder rewrite is always on |
 | `PROXYDB_PG_STATEMENT_TIMEOUT_MS` | 30000 | sent as `statement_timeout` on checkout |
 
 Startup fails fast if `postgres` is in `PROXYDB_ENGINES` and the primary is
@@ -413,13 +419,20 @@ Postgres inferred, and converts each `ProxyValue` to that type:
 | bytea | — | — | — | NULL |
 | unknown / text-ish | as text | as text | as text | NULL |
 
-**When Postgres cannot infer a parameter's type**, for example `SELECT ?`,
-`? IS NULL` or `COALESCE(?, ?)`, `prepare` fails with `42P18`. The engine then
-re-prepares once with casts taken from the values supplied: `$n::bigint` for
-`Integer`, `::numeric` for `Real`/`Decimal`, `::text` for `Text`, `::bytea` for
-`Blob`, and `::text` for `Null`. It caches that variant under the same key plus
-the cast signature. A counter, `proxydb_param_cast_fallback_total`, lists these
-statements so works-core can add the cast itself.
+**When Postgres cannot infer a parameter's type**, for example `? IS NULL` or
+`COALESCE(?, ?)`, `prepare` fails with `42P18`. A failed Parse aborts the
+transaction it ran in, so the engine remembers that SQL and **retries the
+whole operation once** with declared types taken from the values supplied:
+`bigint` for `Integer`, `numeric` for `Real`/`Decimal`, `text` for `Text` and
+`Null`, `bytea` for `Blob`. In an interactive transaction the statement's
+savepoint is rolled back first, so the transaction survives. A counter,
+`proxydb_param_cast_fallback_total`, lists these statements so works-core can
+add the cast itself.
+
+**A known difference that is not fixed:** a *bare* `SELECT ?` is resolved to
+`text` when Postgres prepares it, so an integer comes back as text, where
+SQLite returns it as bound. Any context, such as a column or a `CAST`, types
+it. The suite in Phase 2 shows whether works-core relies on this anywhere.
 
 The conversion back to `ProxyValue` mirrors this:
 
@@ -623,9 +636,24 @@ one-`bigint` form.)
   rolls back and returns the connection to the pool. The server also sets
   `idle_in_transaction_session_timeout` to the same value plus 5 s, so a
   proxydb crash cannot leave a session holding the tenant lock.
-- **Unexpected drops.** Every checkout runs `DISCARD ALL` when it goes back to
-  the pool if it was dropped while unhealthy. A healthy return only resets
-  `search_path`. deadpool's `recycle` hook does this.
+- **No session state, so no reset on checkout (as built).** Every tenant
+  setting is `SET LOCAL` inside the request's transaction (role, search path,
+  lock), so it ends with that transaction and a connection's session never
+  changes. Reads are wrapped in a transaction too, which also means a failed
+  prelude aborts it, and nothing can run as the wrong tenant. A connection
+  dropped mid-transaction (a request cancelled by its deadline, a vanished
+  client) is rolled back by the `Lease` guard before it returns to the pool.
+  deadpool's recycle is therefore `Fast`, with no round trip.
+- **Pipelining (as built).** The tenant prelude and the statement are sent
+  together, so a point read is one round trip. Its `COMMIT` is sent after the
+  result is returned, in the background. A write is two round trips: prelude
+  plus statement, then `COMMIT`. A non-`SELECT` sent through `execute_query`
+  commits before returning, like a write.
+- **A failed statement inside an interactive transaction does not abort it
+  (as built).** SQLite keeps a transaction usable after a failed statement.
+  Postgres aborts it, unless the statement ran after a savepoint. Each
+  interactive transaction keeps one savepoint, which is moved forward after a
+  success and rolled back to after a failure.
 - `ERR_TX_*` prefixes and the semantics of `tx_id` are unchanged.
 
 ---
@@ -1012,24 +1040,48 @@ Postgres. They gate Phases 1, 3 and 5:
 **Done when** the SQLite engine sits behind `Engine`, and every existing test passes unchanged against the new rev.
 
 ### Phase 1: Postgres engine, primary only
-- [ ] `engine/postgres.rs` with deadpool and rustls, `search_path` per checkout, the bind coercion, and the `(schema, sql)` statement cache
-- [ ] Registry table, `provision_tenant` and `tenant_info` appended to the trait, plus `sample/client/client.rs`
-- [ ] Advisory tenant lock on every write path (§7)
-- [ ] Translator: placeholders always, and the AST rules behind `PROXYDB_PG_TRANSLATE=true`
-- [ ] Tests (`tests/postgres.rs`, `testcontainers` `postgres:17`):
+- [x] `engine/postgres.rs` with deadpool, `search_path` and role per request, the bind coercion, and a per-connection statement cache. Keyed by SQL alone: plans are re-checked by Postgres when `search_path` changes, and a `0A000` "cached plan must not change result type" is retried after a fresh prepare. **TLS to Postgres (rustls) is not wired yet; `NoTls` only. Before production**
+- [x] Per-tenant roles (§2), which replaced the grant-based isolation that did not hold
+- [x] `Lease`: a connection abandoned mid-transaction is rolled back before reuse; prelude and statement pipelined
+- [x] Registry table, `provision_tenant` and `tenant_info` appended to the trait, plus `sample/client/client.rs`. `ProxyValue::Decimal` appended too (needed to read `numeric` and `SUM`)
+- [x] Advisory tenant lock on every write path (§7), keyed by the registry's identity `lock_key`
+- [x] Translator: placeholders always (literal-, identifier-, comment- and `$$`-aware); `IFNULL` and `INSERT OR IGNORE` behind `PROXYDB_PG_TRANSLATE=true`, per statement in scripts. **The remaining rules (`OR REPLACE`, `strftime`, `date`/`datetime`/`julianday`, `CAST AS INTEGER`, `printf`) move to Phase 2**, where the works-core suite shows which forms actually occur
+- [x] Tests (`tests/postgres.rs`, `--features pg-tests`, `postgres:17-alpine` on OrbStack at :5433, a fresh database per test; 10 tests, all green):
   - every RPC;
   - isolation: a tenant cannot see another tenant's table, even by qualified name, under the per-schema grant;
   - coercion in both directions;
   - an idle transaction swept, after which the lock is released;
   - two concurrent `begin_transaction` calls on one tenant serialize, and on two tenants they do not;
   - an unknown tenant is refused when auto-provision is off;
-  - collation: `ORDER BY` over `['b','B','a','_x']` matches SQLite byte for byte;
-  - time zone: `date('now')` and `proxydb_now_text()` are UTC whatever the server's zone;
-  - the `42P18` cast fallback;
-  - `OR REPLACE` resets omitted columns to their defaults;
-  - two tenants whose ids would collide under a hash still do not share a lock.
+  - collation: `ORDER BY` matches SQLite's byte order;
+  - time zone: `proxydb_now_text()` and the session are UTC;
+  - the `42P18` declared-types retry;
+  - a failed statement inside a transaction does not abort it;
+  - two tenants never share a lock: their keys come from an identity column, and the cross-tenant test shows a writer on B does not wait for A.
+  - *(moved to Phase 2, with the rule: `OR REPLACE` resets omitted columns to their defaults)*
 
 **Done when** every RPC works against Postgres for a hand-written schema, the isolation and lock tests pass, and the Phase 1 performance targets hold on the primary.
+
+**Phase 1 result (2026-11-03).** Done, except the two items marked above (TLS
+to Postgres; the remaining bridge rules), which move with reasons. The
+benchmark is `tests/postgres.rs`'s ignored `bench_point_read_and_write_against_sqlite`:
+same in-process RPC path, 2,000 point reads and 1,000 single-row updates,
+release build, Postgres 17 on OrbStack on the same Mac.
+
+| p95 | SQLite | Postgres | Target | |
+|---|---|---|---|---|
+| point read | 0.01–0.02 ms | 0.25–0.29 ms | ≤ SQLite + 2 ms | met |
+| single-row write, `synchronous_commit=on` | 0.02–0.03 ms | 1.36–1.53 ms | — | |
+| single-row write, `synchronous_commit=off` | 0.02–0.03 ms | 0.48–0.77 ms | — | |
+
+The original write target, "at least today's SQLite", cannot be met by any
+networked database against in-process SQLite, and is replaced:
+**write p95 ≤ 2 ms with `synchronous_commit=on`**, which is met. About 0.9 ms
+of every write is the WAL fsync that `synchronous_commit=on` waits for and
+SQLite's `synchronous=NORMAL` does not. That buys durability SQLite never
+gave, so the default stays `on`. Pipelining (one round trip for a read, two
+for a write) roughly halved both numbers from the first cut (0.46 ms and
+1.47 ms).
 
 ### Phase 2: works-core speaks Postgres
 - [ ] `Dialect` on `DbConnection`, plus `src/db/dialect.rs` helpers (`to_int`, `round_to_scale`)

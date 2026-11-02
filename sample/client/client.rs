@@ -25,6 +25,13 @@ pub enum ProxyValue {
     Real(f64),
     Text(String),
     Blob(Vec<u8>),
+    Decimal(String),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TenantInfo {
+    pub backend: String,
+    pub dialect: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -86,6 +93,8 @@ pub trait DatabaseProxy {
     async fn commit_transaction(tx_id: String) -> Result<(), String>;
     async fn rollback_transaction(tx_id: String) -> Result<(), String>;
     async fn execute_script(tenant_id: String, sql: String) -> Result<(), String>;
+    async fn provision_tenant(tenant_id: String) -> Result<(), String>;
+    async fn tenant_info(tenant_id: String) -> Result<TenantInfo, String>;
 }
 
 async fn run_query(
@@ -212,7 +221,7 @@ async fn connect_tls(server_addr: (std::net::IpAddr, u16)) -> anyhow::Result<Dat
 // ---------------------------------------------------------
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000);
+    let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8443);
 
     println!(
         "⏳ Connecting (mTLS) to tarpc Turso Proxy at {}:{}...",
@@ -227,6 +236,14 @@ async fn main() -> anyhow::Result<()> {
     println!("--------------------------------------------------");
     println!("👤 Connected! Executing queries for: {}", tenant);
     println!("--------------------------------------------------");
+
+    // provision_tenant is idempotent: it creates the tenant on the engine new
+    // tenants go to (a Postgres schema, or nothing yet for SQLite, whose file
+    // appears on first use). tenant_info says which engine — and so which SQL
+    // dialect — the tenant is on.
+    client.provision_tenant(context::current(), tenant.clone()).await?.map_err(anyhow::Error::msg)?;
+    let info = client.tenant_info(context::current(), tenant.clone()).await?.map_err(anyhow::Error::msg)?;
+    println!("➤ {} is on {} (dialect {})", tenant, info.backend, info.dialect);
 
     // // Query 1: Create a table
     println!("➤ Sending Query 1 (CREATE TABLE)...");

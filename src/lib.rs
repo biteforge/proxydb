@@ -31,6 +31,11 @@ pub enum ProxyValue {
     Real(f64),
     Text(String),
     Blob(Vec<u8>),
+    // An exact decimal as canonical text ("2.50000"). Only the Postgres
+    // engine produces it, for `numeric` columns and for SUM/AVG, which
+    // Postgres widens to numeric (docs/plan/postgres.md §6a). Appended last:
+    // bincode numbers variants by position, so the five above keep theirs.
+    Decimal(String),
 }
 
 impl From<&str> for ProxyValue {
@@ -86,6 +91,13 @@ impl ProxyValue {
         }
     }
 
+    pub fn as_decimal(&self) -> Option<&str> {
+        match self {
+            ProxyValue::Decimal(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, ProxyValue::Null)
     }
@@ -117,6 +129,14 @@ pub struct BatchResult {
 pub struct ExecuteResult {
     pub rows_affected: u64,
     pub last_insert_rowid: i64,
+}
+
+// What `tenant_info` reports: which engine holds the tenant, and therefore
+// which SQL dialect its callers must speak (docs/plan/postgres.md §3, §5).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TenantInfo {
+    pub backend: String,
+    pub dialect: String,
 }
 
 // ---------------------------------------------------------
@@ -170,6 +190,11 @@ pub trait DatabaseProxy {
     // statements. Not itself wrapped in a transaction: whether the blob's
     // statements are atomic depends on any BEGIN/COMMIT it contains itself.
     async fn execute_script(tenant_id: String, sql: String) -> Result<(), String>;
+    // Creates the tenant's database on the engine new tenants go to, and
+    // records it in the registry. Idempotent. On the SQLite engine it only
+    // records the tenant: the file still appears on first use.
+    async fn provision_tenant(tenant_id: String) -> Result<(), String>;
+    async fn tenant_info(tenant_id: String) -> Result<TenantInfo, String>;
 }
 
 // ---------------------------------------------------------
@@ -214,6 +239,10 @@ pub fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
+pub use engine::postgres::PgSettings;
+#[cfg(feature = "server")]
+pub use registry::UnknownTenant;
 #[cfg(feature = "server")]
 pub use server::{serve_connection, ProxyServer};
 

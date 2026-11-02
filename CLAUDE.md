@@ -24,8 +24,8 @@ progress tracker.
 | `src/lib.rs` | The contract: `ProxyValue`, `ResultSet`/`ExecuteResult`/`BatchResult`, the `DatabaseProxy` tarpc trait, the `ERR_*` prefixes, `validate_tenant_id` |
 | `src/client.rs` | `proxydb::client`: an sqlx-flavoured client bound to one tenant, plus `connect_mtls` |
 | `src/server/mod.rs` | `ProxyServer`: validation, routing to an engine, interactive transaction sessions and their idle sweep, metrics, `serve_connection` |
-| `src/engine/` | `Engine`/`EngineTx` traits; `sqlite.rs` is the libsql engine |
-| `src/registry.rs` | Which engine holds a tenant (Phase 0: always SQLite) |
+| `src/engine/` | `Engine`/`EngineTx` traits; `sqlite.rs` (libsql), `postgres.rs` (schema + role per tenant, advisory lock per write), `translate.rs` (`?`→`$n` and the SQLite bridge rules) |
+| `src/registry.rs` | Which engine holds a tenant; the `proxydb.tenants` table on Postgres, and provisioning |
 | `src/main.rs` | The `proxydb-server` binary: mTLS listener, sweeps, `/metrics` and health on 9090, graceful shutdown |
 | `sample/client/` | `proxydb-client` (a load client) and `proxydb-client-transaction-example` |
 | `tests/` | Integration tests over an in-process channel (`tests/common`) |
@@ -37,7 +37,16 @@ and the client.
 ## Commands
 
 ```bash
-cargo test                                  # 37 tests, no network, no TLS
+cargo test                                  # 43 tests, no network, no TLS
+
+# The Postgres engine, against a real Postgres (OrbStack, port 5433):
+docker run -d --name proxydb-pg-primary -p 5433:5432 \
+  -e POSTGRES_USER=proxydb -e POSTGRES_PASSWORD=proxydb-dev -e POSTGRES_DB=proxydb \
+  -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" postgres:17-alpine
+PROXYDB_TEST_PG_URL=postgres://proxydb:proxydb-dev@localhost:5433/proxydb \
+  cargo test --features pg-tests --no-fail-fast   # --no-fail-fast: cargo stops at the first failing binary
+# Its benchmark (Phase 1's performance gate), release build:
+PROXYDB_TEST_PG_URL=... cargo test --release --features pg-tests --test postgres bench -- --ignored --nocapture
 cargo build --no-default-features --lib     # what the six consumers compile
 cargo build --release --bin proxydb-server
 
@@ -55,6 +64,7 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_IDLE_TIMEOUT_SECS` | 1800 | idle SQLite connections are evicted |
 | `PROXYDB_TX_TIMEOUT_SECS` | 30 | an interactive transaction idle this long is rolled back |
 | `PROXYDB_METRICS_ADDR` | `0.0.0.0:9090` | Prometheus `/metrics` and health |
+| `PROXYDB_ENGINES` | `sqlite` | `sqlite`, `postgres`, or both; the Postgres variables are in `docs/plan/postgres.md` §3 |
 
 The listen port is hardcoded to **8443**.
 

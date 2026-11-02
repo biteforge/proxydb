@@ -11,7 +11,7 @@ use proxydb::client::{ProxyClient, TlsConfig, connect_mtls};
 // commit/rollback).
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000);
+    let server_addr = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8443);
 
     println!(
         "⏳ Connecting (mTLS) to proxydb at {}:{}...",

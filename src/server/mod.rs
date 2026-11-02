@@ -16,13 +16,14 @@ use tarpc::context;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::engine::postgres::{primary_pool, PgSettings, PostgresEngine};
 use crate::engine::sqlite::SqliteEngine;
 use crate::engine::{Engine, EngineTx};
-use crate::registry::{Backend, Registry};
+use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL};
 use crate::util::now_millis;
 use crate::{
     validate_tenant_id, BatchResult, DatabaseProxy, DatabaseProxyRequest, DatabaseProxyResponse, ExecuteResult,
-    ProxyValue, ResultSet, ERR_TX_NOT_FOUND, ERR_VALIDATION,
+    ProxyValue, ResultSet, TenantInfo, ERR_DB_CONNECT, ERR_TX_NOT_FOUND, ERR_VALIDATION,
 };
 
 const MAX_BATCH_STATEMENTS: usize = 1000;
@@ -52,6 +53,7 @@ impl TxSession {
 #[derive(Clone)]
 pub struct ProxyServer {
     sqlite: Arc<SqliteEngine>,
+    postgres: Option<Arc<PostgresEngine>>,
     registry: Arc<Registry>,
     tx_sessions: Arc<DashMap<String, Arc<TxSession>>>,
 }
@@ -61,11 +63,38 @@ impl ProxyServer {
     // Tests point this at a `tempfile::tempdir()` for isolation; the real
     // server points it at `./data`.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
         ProxyServer {
-            sqlite: Arc::new(SqliteEngine::new(data_dir.into())),
-            registry: Arc::new(Registry::default()),
+            sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
+            postgres: None,
+            registry: Arc::new(Registry::sqlite_only(data_dir)),
             tx_sessions: Arc::new(DashMap::new()),
         }
+    }
+
+    // Both engines: SQLite files in `data_dir` for the tenants still there,
+    // Postgres for the rest, with the registry on the Postgres primary.
+    // Creates the registry and function schemas if they are missing, and
+    // fails if the primary cannot be reached.
+    pub async fn with_postgres(
+        data_dir: impl Into<PathBuf>,
+        settings: PgSettings,
+        unknown: UnknownTenant,
+    ) -> Result<Self, String> {
+        let data_dir = data_dir.into();
+        let pool = primary_pool(&settings)?;
+        let client = pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}postgres primary: {e}"))?;
+        client
+            .batch_execute(BOOTSTRAP_SQL)
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}bootstrapping the registry: {e}"))?;
+        drop(client);
+        Ok(ProxyServer {
+            sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
+            postgres: Some(Arc::new(PostgresEngine::new(pool.clone(), &settings))),
+            registry: Arc::new(Registry::with_postgres(pool, data_dir, unknown)),
+            tx_sessions: Arc::new(DashMap::new()),
+        })
     }
 
     pub fn cached_tenant_count(&self) -> usize {
@@ -145,13 +174,18 @@ impl ProxyServer {
         self.sqlite.checkpoint_all().await;
     }
 
-    // Validates the tenant id and returns the engine that holds it.
-    async fn engine_for(&self, tenant_id: &str) -> Result<&dyn Engine, String> {
+    // Validates the tenant id and returns it resolved, with its engine.
+    async fn engine_for(&self, tenant_id: &str) -> Result<(TenantRef, &dyn Engine), String> {
         validate_tenant_id(tenant_id)?;
-        match self.registry.resolve(tenant_id).await? {
-            Backend::Sqlite => Ok(self.sqlite.as_ref()),
-            Backend::Postgres => Err(format!("{ERR_VALIDATION}the postgres engine is not enabled")),
-        }
+        let t = self.registry.resolve(tenant_id).await?;
+        let engine: &dyn Engine = match t.backend {
+            Backend::Sqlite => self.sqlite.as_ref(),
+            Backend::Postgres => match &self.postgres {
+                Some(pg) => pg.as_ref(),
+                None => return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled")),
+            },
+        };
+        Ok((t, engine))
     }
 
     fn session(&self, tx_id: &str) -> Result<Arc<TxSession>, String> {
@@ -202,7 +236,11 @@ impl DatabaseProxy for ProxyServer {
         params: Vec<ProxyValue>,
     ) -> Result<ResultSet, String> {
         let start = Instant::now();
-        let result = async { self.engine_for(&tenant_id).await?.query(&tenant_id, &sql, &params).await }.await;
+        let result = async {
+            let (t, engine) = self.engine_for(&tenant_id).await?;
+            engine.query(&t, &sql, &params).await
+        }
+        .await;
         Self::finish_request("execute_query", result, start.elapsed())
     }
 
@@ -215,7 +253,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<BatchResult, String> {
         let start = Instant::now();
         let result = async {
-            let engine = self.engine_for(&tenant_id).await?;
+            let (t, engine) = self.engine_for(&tenant_id).await?;
             if statements.is_empty() {
                 return Ok(BatchResult { results: vec![] });
             }
@@ -225,7 +263,7 @@ impl DatabaseProxy for ProxyServer {
                     statements.len()
                 ));
             }
-            engine.batch(&tenant_id, &statements).await
+            engine.batch(&t, &statements).await
         }
         .await;
         Self::finish_request("execute_batch", result, start.elapsed())
@@ -240,7 +278,11 @@ impl DatabaseProxy for ProxyServer {
         params: Vec<ProxyValue>,
     ) -> Result<ExecuteResult, String> {
         let start = Instant::now();
-        let result = async { self.engine_for(&tenant_id).await?.execute(&tenant_id, &sql, &params).await }.await;
+        let result = async {
+            let (t, engine) = self.engine_for(&tenant_id).await?;
+            engine.execute(&t, &sql, &params).await
+        }
+        .await;
         Self::finish_request("execute", result, start.elapsed())
     }
 
@@ -248,7 +290,8 @@ impl DatabaseProxy for ProxyServer {
     async fn begin_transaction(self, _ctx: context::Context, tenant_id: String) -> Result<String, String> {
         let start = Instant::now();
         let result = async {
-            let tx = self.engine_for(&tenant_id).await?.begin(&tenant_id).await?;
+            let (t, engine) = self.engine_for(&tenant_id).await?;
+            let tx = engine.begin(&t).await?;
             let tx_id = Uuid::new_v4().to_string();
             let session = Arc::new(TxSession {
                 tx: Mutex::new(Some(tx)),
@@ -323,8 +366,41 @@ impl DatabaseProxy for ProxyServer {
     #[tracing::instrument(skip(self, _ctx, sql), fields(tenant_id = %tenant_id))]
     async fn execute_script(self, _ctx: context::Context, tenant_id: String, sql: String) -> Result<(), String> {
         let start = Instant::now();
-        let result = async { self.engine_for(&tenant_id).await?.script(&tenant_id, &sql).await }.await;
+        let result = async {
+            let (t, engine) = self.engine_for(&tenant_id).await?;
+            engine.script(&t, &sql).await
+        }
+        .await;
         Self::finish_request("execute_script", result, start.elapsed())
+    }
+
+    // New tenants go to Postgres when it is enabled. A tenant that already
+    // has a SQLite file is recorded as SQLite instead: provisioning never
+    // moves data (moving is proxydb-migrate's job, §8).
+    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    async fn provision_tenant(self, _ctx: context::Context, tenant_id: String) -> Result<(), String> {
+        let start = Instant::now();
+        let result = async {
+            validate_tenant_id(&tenant_id)?;
+            if self.postgres.is_none() {
+                return Ok(());
+            }
+            let backend = if self.sqlite.has_file(&tenant_id) { Backend::Sqlite } else { Backend::Postgres };
+            self.registry.provision(&tenant_id, backend).await.map(|_| ())
+        }
+        .await;
+        Self::finish_request("provision_tenant", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    async fn tenant_info(self, _ctx: context::Context, tenant_id: String) -> Result<TenantInfo, String> {
+        let start = Instant::now();
+        let result = async {
+            let (t, _) = self.engine_for(&tenant_id).await?;
+            Ok(TenantInfo { backend: t.backend.as_str().to_string(), dialect: t.backend.as_str().to_string() })
+        }
+        .await;
+        Self::finish_request("tenant_info", result, start.elapsed())
     }
 }
 

@@ -9,22 +9,25 @@
 
 use async_trait::async_trait;
 
+use crate::registry::TenantRef;
 use crate::{BatchResult, ExecuteResult, ProxyValue, ResultSet};
 
+pub(crate) mod postgres;
 pub(crate) mod sqlite;
+pub(crate) mod translate;
 
 #[async_trait]
 pub(crate) trait Engine: Send + Sync {
-    async fn query(&self, tenant_id: &str, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String>;
-    async fn execute(&self, tenant_id: &str, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String>;
+    async fn query(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String>;
+    async fn execute(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String>;
     // All-or-nothing: either every statement ran and the batch committed, or
     // nothing did. The statement count limit is checked by the caller.
-    async fn batch(&self, tenant_id: &str, statements: &[(String, Vec<ProxyValue>)]) -> Result<BatchResult, String>;
-    async fn script(&self, tenant_id: &str, sql: &str) -> Result<(), String>;
+    async fn batch(&self, t: &TenantRef, statements: &[(String, Vec<ProxyValue>)]) -> Result<BatchResult, String>;
+    async fn script(&self, t: &TenantRef, sql: &str) -> Result<(), String>;
     // Opens an interactive transaction that excludes every other write to the
     // tenant until it is committed or rolled back (SQLite's BEGIN IMMEDIATE,
     // Postgres's tenant advisory lock — §7).
-    async fn begin(&self, tenant_id: &str) -> Result<Box<dyn EngineTx>, String>;
+    async fn begin(&self, t: &TenantRef) -> Result<Box<dyn EngineTx>, String>;
 }
 
 #[async_trait]

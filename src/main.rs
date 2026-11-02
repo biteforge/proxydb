@@ -188,6 +188,48 @@ fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
     anyhow::bail!("no private key found in {path}")
 }
 
+// ---------------------------------------------------------
+// Engines (docs/plan/postgres.md §3)
+// ---------------------------------------------------------
+// PROXYDB_ENGINES=sqlite (the default) keeps today's behaviour exactly.
+// Naming postgres requires PROXYDB_PG_PRIMARY_URL and fails fast at startup
+// if the primary cannot be reached, as works-server does for proxydb itself.
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+async fn build_server() -> anyhow::Result<ProxyServer> {
+    let engines = std::env::var("PROXYDB_ENGINES").unwrap_or_else(|_| "sqlite".into());
+    let names: Vec<&str> = engines.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if let Some(bad) = names.iter().find(|n| !matches!(**n, "sqlite" | "postgres")) {
+        anyhow::bail!("PROXYDB_ENGINES names an unknown engine: {bad}");
+    }
+    if !names.contains(&"postgres") {
+        return Ok(ProxyServer::new("./data"));
+    }
+    let tx_timeout_secs: u64 = env_or("PROXYDB_TX_TIMEOUT_SECS", 30);
+    let settings = proxydb::PgSettings {
+        primary_url: std::env::var("PROXYDB_PG_PRIMARY_URL")
+            .context("PROXYDB_PG_PRIMARY_URL must be set when PROXYDB_ENGINES names postgres")?,
+        write_pool_max: env_or("PROXYDB_PG_WRITE_POOL_MAX", 32),
+        tenant_concurrency: env_or("PROXYDB_PG_TENANT_CONCURRENCY", 8),
+        statement_timeout_ms: env_or("PROXYDB_PG_STATEMENT_TIMEOUT_MS", 30_000),
+        // The server-side backstop for the idle-transaction sweep: a proxydb
+        // crash cannot leave a session holding a tenant lock (§7).
+        idle_in_transaction_timeout_ms: (tx_timeout_secs + 5) * 1000,
+        translate: env_or("PROXYDB_PG_TRANSLATE", false),
+    };
+    let unknown = if env_or("PROXYDB_PG_AUTO_PROVISION", false) {
+        proxydb::UnknownTenant::Postgres
+    } else {
+        proxydb::UnknownTenant::parse(&std::env::var("PROXYDB_UNKNOWN_TENANT").unwrap_or_else(|_| "sqlite".into()))
+            .map_err(anyhow::Error::msg)?
+    };
+    let server = ProxyServer::with_postgres("./data", settings, unknown).await.map_err(anyhow::Error::msg)?;
+    tracing::info!(engines = %engines, ?unknown, "postgres engine enabled");
+    Ok(server)
+}
+
 // Reads PROXYDB_TLS_CERT / PROXYDB_TLS_KEY / PROXYDB_TLS_CLIENT_CA and builds
 // a client-cert-verifying TLS acceptor. Fails fast on startup rather than
 // falling back to plaintext if config is missing or invalid.
@@ -239,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(?server_addr, "proxydb-server listening (mTLS required)");
 
-    let server_state = ProxyServer::new("./data");
+    let server_state = build_server().await?;
 
     let idle_timeout_secs: u64 = std::env::var("PROXYDB_IDLE_TIMEOUT_SECS")
         .ok()

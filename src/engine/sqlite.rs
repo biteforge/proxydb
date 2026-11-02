@@ -16,6 +16,7 @@ use libsql::{Builder, Connection, Transaction, TransactionBehavior, Value};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{Engine, EngineTx};
+use crate::registry::TenantRef;
 use crate::util::now_millis;
 use crate::{
     BatchResult, ExecuteResult, ProxyValue, ResultSet, ERR_DB_BUILD, ERR_DB_CONNECT, ERR_SQL, ERR_TX_BEGIN,
@@ -30,6 +31,9 @@ impl From<&ProxyValue> for Value {
             ProxyValue::Real(f) => Value::Real(*f),
             ProxyValue::Text(s) => Value::Text(s.clone()),
             ProxyValue::Blob(b) => Value::Blob(b.clone()),
+            // SQLite has no decimal type; its tenants keep REAL storage
+            // (docs/plan/postgres.md §6a).
+            ProxyValue::Decimal(d) => d.trim().parse().map_or_else(|_| Value::Text(d.clone()), Value::Real),
         }
     }
 }
@@ -123,6 +127,11 @@ impl SqliteEngine {
                 apply_pragma(conn, entry.key(), "PRAGMA wal_checkpoint(TRUNCATE);").await;
             }
         }
+    }
+
+    // Whether a tenant's file exists, without creating it.
+    pub(crate) fn has_file(&self, tenant_id: &str) -> bool {
+        self.db_path(tenant_id).exists()
     }
 
     fn db_path(&self, tenant_id: &str) -> PathBuf {
@@ -251,7 +260,8 @@ async fn collect_result_set(mut rows: libsql::Rows) -> Result<ResultSet, String>
 
 #[async_trait]
 impl Engine for SqliteEngine {
-    async fn query(&self, tenant_id: &str, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
+    async fn query(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
+        let tenant_id = t.id.as_str();
         let entry = self.tenant_entry(tenant_id);
         let mut guard = entry.state.lock().await;
         let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
@@ -266,7 +276,8 @@ impl Engine for SqliteEngine {
         Ok(result)
     }
 
-    async fn execute(&self, tenant_id: &str, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String> {
+    async fn execute(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String> {
+        let tenant_id = t.id.as_str();
         let entry = self.tenant_entry(tenant_id);
         let mut guard = entry.state.lock().await;
         let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
@@ -284,7 +295,8 @@ impl Engine for SqliteEngine {
         })
     }
 
-    async fn batch(&self, tenant_id: &str, statements: &[(String, Vec<ProxyValue>)]) -> Result<BatchResult, String> {
+    async fn batch(&self, t: &TenantRef, statements: &[(String, Vec<ProxyValue>)]) -> Result<BatchResult, String> {
+        let tenant_id = t.id.as_str();
         let entry = self.tenant_entry(tenant_id);
         let mut guard = entry.state.lock().await;
         let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
@@ -330,7 +342,8 @@ impl Engine for SqliteEngine {
         Ok(BatchResult { results })
     }
 
-    async fn script(&self, tenant_id: &str, sql: &str) -> Result<(), String> {
+    async fn script(&self, t: &TenantRef, sql: &str) -> Result<(), String> {
+        let tenant_id = t.id.as_str();
         let entry = self.tenant_entry(tenant_id);
         let mut guard = entry.state.lock().await;
         let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
@@ -341,7 +354,8 @@ impl Engine for SqliteEngine {
         Ok(())
     }
 
-    async fn begin(&self, tenant_id: &str) -> Result<Box<dyn EngineTx>, String> {
+    async fn begin(&self, t: &TenantRef) -> Result<Box<dyn EngineTx>, String> {
+        let tenant_id = t.id.as_str();
         let entry = self.tenant_entry(tenant_id);
         // Owned guard (vs. entry.state.lock() elsewhere): this one has to
         // outlive the current RPC call and live inside the transaction, since

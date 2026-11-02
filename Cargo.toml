@@ -43,6 +43,13 @@ metrics = { version = "0.24.6", optional = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, optional = true }
 uuid = { version = "1.23.4", features = ["v4"], optional = true }
 async-trait = { version = "0.1", optional = true }
+# The Postgres engine (docs/plan/postgres.md Phase 1). Server-only.
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4"], optional = true }
+deadpool-postgres = { version = "0.14", optional = true }
+tokio-postgres-rustls = { version = "0.13", optional = true }
+rust_decimal = { version = "1", features = ["db-tokio-postgres"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+bytes = { version = "1", optional = true }
 
 [features]
 default = ["server"]
@@ -57,7 +64,15 @@ server = [
     "dep:metrics-exporter-prometheus",
     "dep:uuid",
     "dep:async-trait",
+    "dep:tokio-postgres",
+    "dep:deadpool-postgres",
+    "dep:tokio-postgres-rustls",
+    "dep:rust_decimal",
+    "dep:chrono",
+    "dep:bytes",
 ]
+# Runs tests/postgres.rs against a real Postgres named by PROXYDB_TEST_PG_URL.
+pg-tests = ["server"]
 
 [[bin]]
 name = "proxydb-client-transaction-example"
