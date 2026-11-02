@@ -593,6 +593,148 @@ logical replication or dual-write machinery.
 
 ---
 
+## 8a. Migrating a tenant from works-admin
+
+Operators move tenants from **works-admin**, the operator console
+(`worksh-io/works-admin`, port 8102), over HTTP and over MCP. They do not get a
+shell on the proxydb host. The `proxydb-migrate` binary in §8 stays as the
+break-glass and scripting path. **Both call the same library code**
+(`proxydb::migrate`), so there is one implementation of copy, verify and
+switch.
+
+### Who does what
+
+| | works-admin | proxydb |
+|---|---|---|
+| Decides *whether* | the operator, holding `tenant.engine.migrate`, after a preview | — |
+| Shows the tenant | name, owner and members from the control plane, as it does today | engine, state, size, schema version and the preflight result, via an admin RPC |
+| Moves the data | **never.** No tenant row passes through works-admin | the job: freeze, copy, verify, switch, all inside proxydb |
+| Records it | `adm_audit`: `attempted` at preview and at commit, then `applied`/`failed` | `proxydb.engine_migrations`: the job and its steps |
+
+This keeps a rule works-admin already has (`control_plane.rs`: "a console that
+could open any tenant's books is a bigger thing to hold than this phase asks
+for"). works-admin sees counts, sizes and a progress bar, never the contents of
+a tenant's books.
+
+### proxydb: an admin surface, and knowing who is calling
+
+Today proxydb trusts any client certificate signed by its CA
+(`WebPkiClientVerifier` in `main.rs`) and never checks *which* service
+presented it. So works-server's certificate could call anything, including a
+migration. Before any admin method exists:
+
+- **Identify the caller per connection.** Read the client certificate's
+  URI SAN, for example `spiffe://worksh.io/works-admin`, when the TLS
+  handshake completes, and attach it to every request on that connection.
+  `PROXYDB_ADMIN_CLIENTS` lists the identities allowed to call admin methods.
+  It is empty by default, so admin methods are off unless configured.
+- **Admin methods are appended to the trait** (wire discriminants, §3). They
+  refuse any non-admin caller with a new `ERR_FORBIDDEN` prefix. The tenant
+  data methods are unchanged and remain open to every service certificate.
+  works-admin's certificate is the one exception: data methods refuse it for
+  every tenant except `works-main-db`. That turns its existing "control plane
+  only" convention into a rule proxydb enforces.
+
+| Admin RPC | Does |
+|---|---|
+| `engine_preflight(tenant, target)` | **Read-only.** Returns the current engine and state, the target, the schema version on both sides, file size and row counts per table, an estimated pause from measured copy throughput, any open transactions, and every **blocker**: values over their `numeric(p,s)` (§6a), a schema version the target cannot reach, a job already running, or the target cluster at its schema limit. It also returns a `preflight_hash` over all of that |
+| `engine_migrate(tenant, target, preflight_hash)` | Refuses if a fresh preflight hashes differently, and returns `ERR_PRECONDITION` with the new result. Otherwise it creates the job and returns its `job_id` |
+| `engine_job(job_id)` | State, current step, table *i* of *n*, rows copied, time elapsed, and the error if it failed |
+| `engine_cancel(job_id)` | Allowed until `switching`. Drops the target schema and lifts the freeze. After that point, the only way back is a rollback |
+| `engine_rollback(tenant, preflight_hash)` | Postgres back to SQLite within the retention window (§8), as a job of its own with the same preflight first |
+
+### The job
+
+```
+preflight ─▶ queued ─▶ freezing ─▶ copying ─▶ verifying ─▶ switching ─▶ done
+                          │           │            │
+                          └───────────┴────────────┴──▶ failed (target dropped, tenant back to active on its source engine)
+```
+
+- **One job per tenant, and `PROXYDB_MIGRATE_CONCURRENCY` (default 1) across
+  tenants.** A second request for the same tenant gets the running job's id.
+- **Freezing** sets the registry state to `migrating`. New writes then get
+  `ERR_TENANT_MIGRATING`. Transactions already open get
+  `PROXYDB_MIGRATE_DRAIN_SECS` (30) to finish, after which they are rolled
+  back. Reads continue against the source throughout.
+- **Copying and verifying** are §8 steps 2–5, unchanged.
+- **Job state is stored** in `proxydb.engine_migrations` on the target
+  cluster, one row per job, with a row per step. If proxydb restarts mid-job,
+  it **fails the job** at boot: drops the target schema, puts the tenant back
+  to `active` on the source, and records `interrupted`. The job is never
+  resumed. A clean retry costs one more pause, which is cheaper than reasoning
+  about a half-copied schema.
+- The `.db.migrated` file and the retention window are as in §8. A rollback is
+  a job in the opposite direction.
+
+### What members see
+
+While a tenant is frozen, its members can read but not write. The
+`ERR_TENANT_MIGRATING` prefix travels through `ProxyDbProvider` like any
+`ERR_*`. In works-core it becomes a coded error (`error_codes.rs`,
+`TENANT_MAINTENANCE`), which works-server returns as a retriable GraphQL
+error. works-ui shows "This workspace is being upgraded. Changes will be
+possible again in a minute." / "Ruang kerja ini sedang ditingkatkan.
+Perubahan bisa dilakukan lagi dalam semenit.", with keys in both locales
+(parity check). This is one of the few errors the client translates, because
+it is coded rather than free text.
+
+works-consumer treats the error as **retriable**: it does not `XACK`, so the
+message is redelivered after the freeze. The workflow dispatch is therefore
+delayed, not lost. A test covers this.
+
+### works-admin: the operation
+
+Its shape copies works-admin's existing grave writes (module billing mode,
+first price): **preview, then commit with a token**, audited across two
+databases in the `catalog::audited` order.
+
+| | HTTP | MCP tool | Permission |
+|---|---|---|---|
+| See a tenant's engine, state and last job | `GET /tenants/{id}/engine` | `tenant_engine` | `tenant.read` |
+| List tenants by engine, with sizes, to choose the next batch | `GET /tenants?engine=sqlite&sort=size` | `list_tenants`, which arrives with works-admin's Phase 1 tenant reads (not built yet), plus an engine filter | `tenant.read` |
+| Preview a move | `POST /tenants/{id}/engine/preview` `{target}` | `preview_tenant_engine` | `tenant.engine.migrate` |
+| Start it | `POST /tenants/{id}/engine` `{target, preview_token}` → `202 {job_id}` | `migrate_tenant_engine` | `tenant.engine.migrate` |
+| Watch it | `GET /tenants/{id}/engine/jobs/{job}` | `tenant_engine_job` | `tenant.read` |
+| Cancel before the switch | `POST …/jobs/{job}/cancel` | `cancel_tenant_engine_job` | `tenant.engine.migrate` |
+| Roll back within the window | `POST /tenants/{id}/engine/rollback/preview`, then commit with the token | `preview_…` / `rollback_tenant_engine` | `tenant.engine.rollback` |
+
+- **The preview is what the operator agrees to.** It names the tenant, its
+  owner, its member count and subscription, then the engine move. It shows the
+  estimated pause in plain words ("members of *Kopi Bibit* cannot save
+  anything for about 40 seconds") and lists every blocker. If there is any
+  blocker, **no token is issued**.
+- **The token** is bound to the operator, the tenant, the target and
+  `preflight_hash`, is single-use, and lasts minutes, like the existing
+  preview tokens. The commit sends the hash to proxydb, so a tenant that
+  changed in between (a migration ran, the size moved, a blocker appeared)
+  gets 409 and a fresh preview.
+- **Audit.** The rows are:
+  - `tenant.engine.preview` at preview time, which `adm_audit` records even
+    if nothing follows (plan §8);
+  - `attempted`, with the target and `preflight_hash`, written *before*
+    calling `engine_migrate`. If that row cannot be written, the RPC is not
+    called;
+  - `job_id`, added once the call returns.
+
+  The job finishes after the HTTP request has returned, so a reconciler task
+  in works-admin polls proxydb every 30 s for jobs with an `attempted` row and
+  no outcome, then writes `applied` or `failed` with proxydb's step log. An
+  `attempted` row with a job id is answerable at any time by asking proxydb.
+- **Two new permissions.** `tenant.engine.migrate` and
+  `tenant.engine.rollback` are added to `access::CATALOG`. Neither is seeded
+  to `reader`. A rollback can be the riskier of the two, because it copies
+  writes back, so it is a separate grant. `adm_seeded_permissions` gives both
+  to `administrator` exactly once.
+- **MCP tier: grave.** The tools follow works-admin plan §8: preview, then
+  commit. An instruction injected through a company name cannot complete a
+  move, because only the server can produce the token.
+- **No batch tool in v1.** Moving tenants one at a time, sorted by size, is
+  the rollout (Phase 5). A batch would be a loop over the same
+  preview-and-commit, added once single moves have a track record.
+
+---
+
 ## 9. Observability
 
 The existing `metrics` names are extended with an `engine` label, and these
@@ -659,7 +801,11 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 
 ### Phase 4: provisioning and migration tooling
 - [ ] works-server calls `provision_tenant` during registration, then `PROXYDB_PG_AUTO_PROVISION=false`
-- [ ] `proxydb-migrate` in both directions, with verification (§8)
+- [ ] `proxydb::migrate` library: copy, verify, switch and rollback, used by both the `proxydb-migrate` CLI and the job runner (§8, §8a)
+- [ ] Caller identity from the client certificate's URI SAN, `PROXYDB_ADMIN_CLIENTS`, `ERR_FORBIDDEN`, and works-admin's certificate limited to `works-main-db` for data RPCs. Tests: works-server's certificate is refused by `engine_migrate`; works-admin's certificate is refused by `execute_query` on a tenant
+- [ ] Admin RPCs (`engine_preflight`, `engine_migrate`, `engine_job`, `engine_cancel`, `engine_rollback`) appended, plus the `proxydb.engine_migrations` job table. Tests: a restart mid-copy fails the job and the tenant is back on SQLite; `preflight_hash` drift is refused; a `numeric` overflow blocks the move
+- [ ] `ERR_TENANT_MIGRATING` → works-core `TENANT_MAINTENANCE` → works-server retriable error → works-ui message in `en` and `id`. works-consumer redelivers rather than acks
+- [ ] works-admin (its own plan, Phase 1b's tenant operations): the endpoints and MCP tools in §8a, `tenant.engine.migrate`/`tenant.engine.rollback`, preview tokens, the audit reconciler, and the proxydb `rev` bump. `tests/tenant_engine.rs` posts through the real router against an in-process `ProxyServer` with both engines, and `scripts/e2e.py` walks a move on the compose stack
 - [ ] The compose stack gains `postgres-primary` and `postgres-replica` services; works-server's `## Docker for testing` documents them
 - [ ] works-web `npm run test:e2e` green with `PROXYDB_ENGINES=postgres`, plus the full-stack flows (register, onboarding, invite staff, tenant switch)
 - [ ] The Berlin88 auction phases (12, 13) on the Postgres stack. The auction close path is the busiest writer
@@ -680,6 +826,9 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 | Behaviour differs in ways the suite does not cover: text vs integer comparison, `LIKE` case, integer division (`5/2` is `2` in both, but `5/2.0` …), NULL ordering (SQLite sorts NULL first in ASC, Postgres last) | Run the full suite on Postgres (Phase 2) and the E2E (Phase 4). Search for `ORDER BY` on nullable columns and add `NULLS FIRST` through a dialect helper |
 | Integer casts round on Postgres and truncate on SQLite, so a floor such as kits buildable gets rounded up | `to_int()` / the translator rule (§6a), plus a cross-engine test with 2.7 units on hand |
 | A value exceeds the declared `numeric(p,s)`, which SQLite accepted silently | `proxydb-migrate` checks before copying and refuses the tenant, listing the rows. Bump the precision with a pg migration first |
+| Any service certificate could start a migration | Admin RPCs check the caller's certificate identity against `PROXYDB_ADMIN_CLIENTS`, which is empty by default. works-admin's certificate cannot read tenant data |
+| An operator moves the wrong tenant, or moves one at a bad moment | Preview names the tenant, owner, members and the pause. The token is bound to that preflight. Cancel works until the switch, and a rollback within the window |
+| proxydb dies mid-migration | The job fails at boot. The target is dropped and the tenant is back on its source. It never resumes |
 | An old client receives `ProxyValue::Decimal` | The variant is appended last, and the providers ship (Phase 2) before any tenant moves (Phase 5) |
 | Money differs between engines | It cannot: money is `INTEGER` minor units on SQLite and `bigint` on Postgres, and the arithmetic is `i64` in Rust. Only non-money quantities are doubles. The hash chain is still verified after each tenant moves |
 | The advisory lock becomes a bottleneck for a busy tenant | It is the same ceiling as today's SQLite writer, so it is no regression. `proxydb_tenant_lock_wait_seconds` shows where to relax it |
