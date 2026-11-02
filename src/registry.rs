@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use deadpool_postgres::Pool;
 
-use crate::{ERR_DB_CONNECT, ERR_INVALID_TENANT};
+use crate::{Maintenance, ERR_DB_CONNECT, ERR_INVALID_TENANT, ERR_VALIDATION};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -61,7 +61,7 @@ impl UnknownTenant {
 }
 
 /// A tenant as an engine needs to see it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TenantRef {
     pub id: String,
     pub backend: Backend,
@@ -69,6 +69,9 @@ pub(crate) struct TenantRef {
     pub schema: String,
     /// Postgres only: the second key of the tenant's advisory lock (§7).
     pub lock_key: i32,
+    /// `active`, `migrating` or `suspended`.
+    pub state: String,
+    pub maintenance: Option<Maintenance>,
 }
 
 /// The tenant's schema and role name: `t_<tenant_id>`, unless that would pass
@@ -98,6 +101,16 @@ CREATE TABLE IF NOT EXISTS proxydb.tenants (
   cluster     text NOT NULL DEFAULT 'default',
   state       text NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'migrating', 'suspended')),
   created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- Maintenance set by an operator (§8b): at most one window per tenant.
+CREATE TABLE IF NOT EXISTS proxydb.tenant_maintenance (
+  tenant_id   text PRIMARY KEY REFERENCES proxydb.tenants ON DELETE CASCADE,
+  mode        text NOT NULL CHECK (mode IN ('read_only', 'offline')),
+  starts_at   timestamptz NOT NULL,
+  ends_at     timestamptz,
+  reason      text NOT NULL,
+  set_by      text NOT NULL,
+  set_at      timestamptz NOT NULL DEFAULT now()
 );
 CREATE SCHEMA IF NOT EXISTS proxydb_fn;
 GRANT USAGE ON SCHEMA proxydb_fn TO PUBLIC;
@@ -129,7 +142,95 @@ impl Registry {
     }
 
     fn sqlite_ref(tenant_id: &str) -> TenantRef {
-        TenantRef { id: tenant_id.to_string(), backend: Backend::Sqlite, schema: String::new(), lock_key: 0 }
+        TenantRef {
+            id: tenant_id.to_string(),
+            backend: Backend::Sqlite,
+            schema: String::new(),
+            lock_key: 0,
+            state: "active".into(),
+            maintenance: None,
+        }
+    }
+
+    /// Gives every SQLite file without a row a `backend='sqlite'` row
+    /// (§8 Phase 4), so maintenance and moves can name it. Idempotent; run at
+    /// boot. Returns how many it recorded.
+    pub(crate) async fn backfill_sqlite_files(&self) -> Result<usize, String> {
+        let Some(pg) = &self.pg else { return Ok(0) };
+        let mut recorded = 0;
+        let entries = match std::fs::read_dir(&self.sqlite_dir) {
+            Ok(e) => e,
+            Err(_) => return Ok(0),
+        };
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(tenant) = name.strip_suffix(".db") else { continue };
+            if crate::validate_tenant_id(tenant).is_err() {
+                continue;
+            }
+            recorded += client
+                .execute(
+                    "INSERT INTO proxydb.tenants (tenant_id, schema_name, backend) VALUES ($1, $2, 'sqlite')
+                     ON CONFLICT (tenant_id) DO NOTHING",
+                    &[&tenant, &schema_name(tenant)],
+                )
+                .await
+                .map_err(|e| format!("{ERR_DB_CONNECT}backfilling {tenant}: {e}"))? as usize;
+        }
+        Ok(recorded)
+    }
+
+    /// Opens (or replaces) a tenant's maintenance window. The tenant must
+    /// have a registry row.
+    pub(crate) async fn set_maintenance(
+        &self,
+        tenant_id: &str,
+        req: &crate::MaintenanceRequest,
+    ) -> Result<(), String> {
+        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}maintenance needs the Postgres registry"))?;
+        if !matches!(req.mode.as_str(), "read_only" | "offline") {
+            return Err(format!("{ERR_VALIDATION}mode must be read_only or offline"));
+        }
+        if req.reason.trim().is_empty() {
+            return Err(format!("{ERR_VALIDATION}a reason is required"));
+        }
+        let now = crate::util::now_millis() as i64;
+        let starts = req.starts_at_ms.unwrap_or(now);
+        if starts < now - 60_000 {
+            return Err(format!("{ERR_VALIDATION}starts_at is in the past; leave it empty for now"));
+        }
+        if req.ends_at_ms.is_some_and(|e| e <= starts) {
+            return Err(format!("{ERR_VALIDATION}ends_at must be after starts_at"));
+        }
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let n = client
+            .execute(
+                "INSERT INTO proxydb.tenant_maintenance (tenant_id, mode, starts_at, ends_at, reason, set_by)
+                 SELECT $1, $2, to_timestamp($3::float8 / 1000), to_timestamp($4::float8 / 1000), $5, $6
+                 WHERE EXISTS (SELECT 1 FROM proxydb.tenants WHERE tenant_id = $1)
+                 ON CONFLICT (tenant_id) DO UPDATE SET mode = excluded.mode, starts_at = excluded.starts_at,
+                    ends_at = excluded.ends_at, reason = excluded.reason, set_by = excluded.set_by, set_at = now()",
+                &[&tenant_id, &req.mode, &(starts as f64), &req.ends_at_ms.map(|e| e as f64), &req.reason, &req.actor],
+            )
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}setting maintenance: {e}"))?;
+        if n == 0 {
+            return Err(format!("{ERR_INVALID_TENANT}{tenant_id} has no registry row"));
+        }
+        self.forget(tenant_id);
+        Ok(())
+    }
+
+    pub(crate) async fn clear_maintenance(&self, tenant_id: &str) -> Result<(), String> {
+        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}maintenance needs the Postgres registry"))?;
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        client
+            .execute("DELETE FROM proxydb.tenant_maintenance WHERE tenant_id = $1", &[&tenant_id])
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}clearing maintenance: {e}"))?;
+        self.forget(tenant_id);
+        Ok(())
     }
 
     fn has_sqlite_file(&self, tenant_id: &str) -> bool {
@@ -154,6 +255,7 @@ impl Registry {
             }
         }
         let found = lookup(pg, tenant_id).await?;
+        let from_row = found.is_some();
         let tenant = match found {
             Some(t) => t,
             None if self.has_sqlite_file(tenant_id) => Self::sqlite_ref(tenant_id),
@@ -165,9 +267,9 @@ impl Registry {
                 }
             },
         };
-        // Only a registry row is cached: a file-backed answer may turn into a
-        // row when the tenant is provisioned or moved.
-        if tenant.backend == Backend::Postgres {
+        // Only a registry row is cached: a file-backed answer without one may
+        // turn into a row when the tenant is provisioned or moved.
+        if from_row {
             self.cache.insert(tenant_id.to_string(), (tenant.clone(), Instant::now()));
         }
         Ok(tenant)
@@ -216,16 +318,26 @@ async fn lookup(pg: &Pool, tenant_id: &str) -> Result<Option<TenantRef>, String>
     let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
     let row = client
         .query_opt(
-            "SELECT backend, schema_name, lock_key FROM proxydb.tenants WHERE tenant_id = $1",
+            "SELECT t.backend, t.schema_name, t.lock_key, t.state, m.mode,
+                    (extract(epoch FROM m.starts_at) * 1000)::int8, (extract(epoch FROM m.ends_at) * 1000)::int8
+             FROM proxydb.tenants t LEFT JOIN proxydb.tenant_maintenance m ON m.tenant_id = t.tenant_id
+             WHERE t.tenant_id = $1",
             &[&tenant_id],
         )
         .await
         .map_err(|e| format!("{ERR_DB_CONNECT}registry lookup: {e}"))?;
     let Some(row) = row else { return Ok(None) };
+    let maintenance = row.get::<_, Option<String>>(4).map(|mode| Maintenance {
+        mode,
+        starts_at_ms: row.get(5),
+        ends_at_ms: row.get(6),
+    });
     Ok(Some(TenantRef {
         id: tenant_id.to_string(),
         backend: Backend::parse(row.get::<_, &str>(0))?,
         schema: row.get(1),
         lock_key: row.get(2),
+        state: row.get(3),
+        maintenance,
     }))
 }

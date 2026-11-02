@@ -29,6 +29,29 @@ pub enum ProxyValue {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TenantStatus {
+    pub backend: String,
+    pub state: String,
+    pub maintenance: Option<Maintenance>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Maintenance {
+    pub mode: String,
+    pub starts_at_ms: i64,
+    pub ends_at_ms: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MaintenanceRequest {
+    pub mode: String,
+    pub starts_at_ms: Option<i64>,
+    pub ends_at_ms: Option<i64>,
+    pub reason: String,
+    pub actor: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TenantInfo {
     pub backend: String,
     pub dialect: String,
@@ -95,6 +118,9 @@ pub trait DatabaseProxy {
     async fn execute_script(tenant_id: String, sql: String) -> Result<(), String>;
     async fn provision_tenant(tenant_id: String) -> Result<(), String>;
     async fn tenant_info(tenant_id: String) -> Result<TenantInfo, String>;
+    async fn tenant_status(tenant_id: String) -> Result<TenantStatus, String>;
+    async fn set_maintenance(tenant_id: String, request: MaintenanceRequest) -> Result<(), String>;
+    async fn clear_maintenance(tenant_id: String, actor: String) -> Result<(), String>;
 }
 
 async fn run_query(

@@ -139,6 +139,40 @@ pub struct TenantInfo {
     pub dialect: String,
 }
 
+// What `tenant_status` reports: where the tenant is, and whether it is in
+// maintenance (docs/plan/postgres.md §8b). A separate call rather than more
+// fields on TenantInfo, because bincode lays struct fields out by position
+// and older clients already decode TenantInfo.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TenantStatus {
+    pub backend: String,
+    /// `active`, `migrating` or `suspended`.
+    pub state: String,
+    pub maintenance: Option<Maintenance>,
+}
+
+/// A maintenance window on one tenant (§8b). `starts_at_ms` in the future is
+/// announced, not yet enforced. `ends_at_ms` is what members are told; it
+/// never lifts the window by itself.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Maintenance {
+    /// `read_only` (writes refused) or `offline` (everything refused).
+    pub mode: String,
+    pub starts_at_ms: i64,
+    pub ends_at_ms: Option<i64>,
+}
+
+/// An operator setting a window (admin callers only). `starts_at_ms`
+/// `None` means now. `reason` is for operators and never shown to members.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MaintenanceRequest {
+    pub mode: String,
+    pub starts_at_ms: Option<i64>,
+    pub ends_at_ms: Option<i64>,
+    pub reason: String,
+    pub actor: String,
+}
+
 // ---------------------------------------------------------
 // 2. The RPC Contract
 // ---------------------------------------------------------
@@ -195,6 +229,12 @@ pub trait DatabaseProxy {
     // records the tenant: the file still appears on first use.
     async fn provision_tenant(tenant_id: String) -> Result<(), String>;
     async fn tenant_info(tenant_id: String) -> Result<TenantInfo, String>;
+    // Engine, state and maintenance window. Open to every service caller:
+    // works-server needs it for the members' banner.
+    async fn tenant_status(tenant_id: String) -> Result<TenantStatus, String>;
+    // Admin callers only (PROXYDB_ADMIN_CLIENTS), on the Postgres registry.
+    async fn set_maintenance(tenant_id: String, request: MaintenanceRequest) -> Result<(), String>;
+    async fn clear_maintenance(tenant_id: String, actor: String) -> Result<(), String>;
 }
 
 // ---------------------------------------------------------
@@ -211,6 +251,12 @@ pub const ERR_TX_ROLLBACK: &str = "Transaction Rollback Error: ";
 pub const ERR_TX_NOT_FOUND: &str = "Transaction Not Found: ";
 pub const ERR_INVALID_TENANT: &str = "Invalid Tenant ID: ";
 pub const ERR_VALIDATION: &str = "Validation Error: ";
+// Followed by a JSON body: {"mode":"read_only","ends_at_ms":…}. Retriable:
+// the tenant is in maintenance (or being moved), not broken (§8b).
+pub const ERR_TENANT_MAINTENANCE: &str = "Tenant Maintenance: ";
+// An admin method from a caller not in PROXYDB_ADMIN_CLIENTS, or a
+// control-plane-only caller reaching for a tenant's data.
+pub const ERR_FORBIDDEN: &str = "Forbidden: ";
 
 // ---------------------------------------------------------
 // 4. Tenant ID validation
@@ -244,7 +290,7 @@ pub use engine::postgres::{PgSettings, ReadRouting};
 #[cfg(feature = "server")]
 pub use registry::UnknownTenant;
 #[cfg(feature = "server")]
-pub use server::{serve_connection, ProxyServer};
+pub use server::{caller_identity, serve_connection, AccessPolicy, ProxyServer};
 
 #[cfg(test)]
 mod tests {

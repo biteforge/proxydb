@@ -198,7 +198,26 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
+fn access_policy() -> proxydb::AccessPolicy {
+    let mut p = proxydb::AccessPolicy::default();
+    p.admin_clients = std::env::var("PROXYDB_ADMIN_CLIENTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if let Ok(t) = std::env::var("PROXYDB_CONTROL_PLANE_TENANT") {
+        p.control_plane_tenant = t;
+    }
+    p
+}
+
 async fn build_server() -> anyhow::Result<ProxyServer> {
+    Ok(build_engines().await?.with_access_policy(access_policy()))
+}
+
+async fn build_engines() -> anyhow::Result<ProxyServer> {
     let engines = std::env::var("PROXYDB_ENGINES").unwrap_or_else(|_| "sqlite".into());
     let names: Vec<&str> = engines.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if let Some(bad) = names.iter().find(|n| !matches!(**n, "sqlite" | "postgres")) {
@@ -351,7 +370,10 @@ async fn main() -> anyhow::Result<()> {
         let acceptor = tls_acceptor.clone();
         async move {
             match acceptor.accept(stream).await {
-                Ok(tls_stream) => Some(tls_stream),
+                Ok(tls_stream) => {
+                    let caller = tls_stream.get_ref().1.peer_certificates().and_then(|c| c.first()).and_then(|c| proxydb::caller_identity(c.as_ref()));
+                    Some((tls_stream, caller))
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "dropped connection that failed TLS handshake");
                     None
@@ -360,10 +382,10 @@ async fn main() -> anyhow::Result<()> {
         }
     })
     .filter_map(future::ready)
-    .map(|tls_stream| {
+    .map(|(tls_stream, caller)| {
         let framed = codec_builder.new_framed(tls_stream);
         let transport = serde_transport::new(framed, Bincode::default());
-        server::BaseChannel::with_defaults(transport)
+        (server::BaseChannel::with_defaults(transport), caller)
     })
     // Stop accepting new channels once a shutdown signal fires; channels
     // already accepted keep draining below until they finish naturally.
@@ -372,10 +394,10 @@ async fn main() -> anyhow::Result<()> {
         shutdown_signal().map(move |()| ready.store(false, Ordering::Relaxed))
     })
     // Bound active channel handlers to avoid overload during bursts.
-    .for_each_concurrent(500, |channel| {
+    .for_each_concurrent(500, |(channel, caller)| {
         // Concurrently within the connection, not one request at a time —
         // see serve_connection for the deadlock the sequential form caused.
-        proxydb::serve_connection(channel, server_state.clone())
+        proxydb::serve_connection(channel, server_state.for_caller(caller))
     })
     .await;
 

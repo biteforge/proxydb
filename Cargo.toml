@@ -50,6 +50,8 @@ tokio-postgres-rustls = { version = "0.13", optional = true }
 rust_decimal = { version = "1", features = ["db-tokio-postgres"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 bytes = { version = "1", optional = true }
+# Reading a client certificate's URI SAN: who is calling (§8a).
+x509-parser = { version = "0.16", optional = true }
 
 [features]
 default = ["server"]
@@ -70,6 +72,7 @@ server = [
     "dep:rust_decimal",
     "dep:chrono",
     "dep:bytes",
+    "dep:x509-parser",
 ]
 # Runs tests/postgres.rs against a real Postgres named by PROXYDB_TEST_PG_URL.
 pg-tests = ["server"]
@@ -80,3 +83,4 @@ path = "sample/client/transaction_example.rs"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+rcgen = "0.13"

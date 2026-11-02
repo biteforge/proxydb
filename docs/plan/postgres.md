@@ -1150,14 +1150,14 @@ follow-up on the seven fractional `INTEGER` columns.
 ### Phase 4: provisioning and migration tooling
 - [ ] works-server calls `provision_tenant` during registration, then `PROXYDB_PG_AUTO_PROVISION=false`
 - [ ] `proxydb::migrate` library: copy, verify, switch and rollback, used by both the `proxydb-migrate` CLI and the job runner (§8, §8a)
-- [ ] Caller identity from the client certificate's URI SAN, `PROXYDB_ADMIN_CLIENTS`, `ERR_FORBIDDEN`, and works-admin's certificate limited to `works-main-db` for data RPCs. Tests: works-server's certificate is refused by `engine_migrate`; works-admin's certificate is refused by `execute_query` on a tenant
+- [x] Caller identity from the client certificate's URI SAN (`caller_identity`, read after each TLS handshake; each connection gets its own `ProxyServer::for_caller`), `PROXYDB_ADMIN_CLIENTS` (empty: admin methods off), `ERR_FORBIDDEN`, and an admin caller limited to `PROXYDB_CONTROL_PLANE_TENANT` (default `works-main-db`) for data RPCs. Tests: an ordinary caller is refused by `set_maintenance`/`clear_maintenance`; the admin caller is refused by `execute_query` on a tenant and reaches the control plane; `caller_identity` reads a URI SAN from a generated certificate (`tests/identity.rs`). *(The `engine_*` admin RPCs come with the migration slice)*
 - [ ] Admin RPCs (`engine_preflight`, `engine_migrate`, `engine_job`, `engine_cancel`, `engine_rollback`) appended, plus the `proxydb.engine_migrations` job table. Tests: a restart mid-copy fails the job and the tenant is back on SQLite; `preflight_hash` drift is refused; a `numeric` overflow blocks the move
-- [ ] Registry backfill: a `backend='sqlite'` row for every existing tenant file, after which a missing row is an unknown tenant
-- [ ] Maintenance (§8b): the `proxydb.tenant_maintenance` table, the check in `ProxyServer`, `set_maintenance`/`clear_maintenance`, and `tenant_info` extended. Tests:
-  - `read_only` refuses `execute` and `begin_transaction` but answers `SELECT`; `offline` refuses both;
-  - a future `starts_at` is not enforced until it arrives;
-  - `works-main-db` is refused;
-  - lifting is refused mid-migration;
+- [x] Registry backfill at boot: a `backend='sqlite'` row for every existing tenant file (`backfill_sqlite_files`), and `provision_tenant` on an existing file records it as SQLite instead of moving it. With every file recorded, `PROXYDB_UNKNOWN_TENANT=refuse` is safe to turn on
+- [x] Maintenance (§8b) in proxydb: the `proxydb.tenant_maintenance` table, the check in `ProxyServer` (writes, `begin_transaction`, scripts and a write sent as a query are refused in `read_only`; everything in `offline`; a tenant being moved is `read_only`; open transactions finish), `set_maintenance`/`clear_maintenance` (admin only), and a new **`tenant_status`** RPC rather than a wider `tenant_info` (bincode lays struct fields out by position; older clients decode `TenantInfo`). `tests/maintenance.rs`, 8 green:
+  - `read_only` refuses `execute`, `begin_transaction`, scripts and `INSERT … RETURNING` as a query, but answers `SELECT`; the error carries `{"mode","ends_at_ms"}`; `offline` refuses reads too;
+  - a future `starts_at` is announced (`tenant_status`) but not enforced until it arrives;
+  - bad windows are refused (mode, past start, end before start, empty reason), and so is `works-main-db`;
+  - lifting is refused while the tenant is being moved;
   - a SQLite tenant is enforced the same way
 - [ ] `ERR_TENANT_MAINTENANCE` → works-core `TENANT_MAINTENANCE` (with `ends_at`) → works-server retriable error plus `Query.workspaceStatus` → works-ui banner, error text and offline page, in `en` and `id`. works-consumer redelivers at `ends_at` rather than acking; works-auction refuses bids. works-web spec `tests/specs/maintenance.e2e.js`: banner for an announced window, save refused in `read_only`, offline page
 - [ ] works-admin: `tenant.maintenance` and `tenant.maintenance.offline` in `access::CATALOG`, the endpoints and MCP tools in §8b, and the overdue-window flag in the reconciler

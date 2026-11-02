@@ -21,6 +21,7 @@ use tokio_postgres::types::{IsNull, ToSql, Type};
 use tokio_postgres::{Row, Statement};
 
 use super::translate;
+use super::translate::reads_only;
 use super::{Engine, EngineTx};
 use crate::registry::TenantRef;
 use crate::{
@@ -352,22 +353,6 @@ fn write_prelude(t: &TenantRef) -> String {
     )
 }
 
-// Whether `execute_query` SQL only reads: its first keyword, past comments
-// and whitespace, is SELECT, WITH or VALUES (§4's non-SELECT guard).
-fn reads_only(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(r) = rest.strip_prefix("--") {
-            rest = r.split_once('\n').map_or("", |(_, r)| r).trim_start();
-        } else if let Some(r) = rest.strip_prefix("/*") {
-            rest = r.split_once("*/").map_or("", |(_, r)| r).trim_start();
-        } else {
-            break;
-        }
-    }
-    let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase();
-    matches!(word.as_str(), "SELECT" | "WITH" | "VALUES")
-}
 
 // Sends the prelude and the work together — one round trip when the
 // statement is already prepared. The prelude is polled first, so it reaches

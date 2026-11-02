@@ -21,10 +21,18 @@ use crate::engine::sqlite::SqliteEngine;
 use crate::engine::{Engine, EngineTx};
 use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL, SQLITE_COMPAT_SQL};
 use crate::util::now_millis;
+use crate::engine::translate::reads_only;
 use crate::{
     validate_tenant_id, BatchResult, DatabaseProxy, DatabaseProxyRequest, DatabaseProxyResponse, ExecuteResult,
-    ProxyValue, ResultSet, TenantInfo, ERR_DB_CONNECT, ERR_TX_NOT_FOUND, ERR_VALIDATION,
+    MaintenanceRequest, ProxyValue, ResultSet, TenantInfo, TenantStatus, ERR_DB_CONNECT, ERR_FORBIDDEN,
+    ERR_TENANT_MAINTENANCE, ERR_TX_NOT_FOUND, ERR_VALIDATION,
 };
+
+/// What a request does to a tenant, for the maintenance check (§8b).
+enum Access<'a> {
+    Read(&'a str),
+    Write,
+}
 
 const MAX_BATCH_STATEMENTS: usize = 1000;
 
@@ -56,6 +64,39 @@ pub struct ProxyServer {
     postgres: Option<Arc<PostgresEngine>>,
     registry: Arc<Registry>,
     tx_sessions: Arc<DashMap<String, Arc<TxSession>>>,
+    // Who is on the other end of this connection: the URI SAN of its client
+    // certificate (docs/plan/postgres.md §8a). Set per connection.
+    caller: Option<Arc<str>>,
+    access: Arc<AccessPolicy>,
+}
+
+/// Who a client certificate (DER) says the caller is: its first URI SAN,
+/// e.g. `spiffe://worksh.io/works-admin` (docs/plan/postgres.md §8a). `None`
+/// for a certificate without one, which then is no admin.
+pub fn caller_identity(cert_der: &[u8]) -> Option<String> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert_der).ok()?;
+    let san = parsed.subject_alternative_name().ok()??;
+    san.value.general_names.iter().find_map(|n| match n {
+        x509_parser::extensions::GeneralName::URI(u) => Some(u.to_string()),
+        _ => None,
+    })
+}
+
+/// Which callers may use the admin methods, and the one tenant they may also
+/// read and write: the control plane.
+#[derive(Debug, Clone)]
+pub struct AccessPolicy {
+    /// PROXYDB_ADMIN_CLIENTS. Empty: the admin methods are off.
+    pub admin_clients: Vec<String>,
+    /// PROXYDB_CONTROL_PLANE_TENANT: the only tenant an admin caller reaches
+    /// with the data methods, and one that cannot be put in maintenance.
+    pub control_plane_tenant: String,
+}
+
+impl Default for AccessPolicy {
+    fn default() -> Self {
+        AccessPolicy { admin_clients: vec![], control_plane_tenant: "works-main-db".into() }
+    }
 }
 
 impl ProxyServer {
@@ -69,6 +110,32 @@ impl ProxyServer {
             postgres: None,
             registry: Arc::new(Registry::sqlite_only(data_dir)),
             tx_sessions: Arc::new(DashMap::new()),
+            caller: None,
+            access: Arc::new(AccessPolicy::default()),
+        }
+    }
+
+    /// The same server, for a connection whose client is `caller`.
+    pub fn for_caller(&self, caller: Option<String>) -> Self {
+        let mut s = self.clone();
+        s.caller = caller.map(Arc::from);
+        s
+    }
+
+    pub fn with_access_policy(mut self, policy: AccessPolicy) -> Self {
+        self.access = Arc::new(policy);
+        self
+    }
+
+    fn is_admin(&self) -> bool {
+        self.caller.as_deref().is_some_and(|c| self.access.admin_clients.iter().any(|a| a == c))
+    }
+
+    fn require_admin(&self) -> Result<(), String> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(format!("{ERR_FORBIDDEN}admin methods need an admin client certificate"))
         }
     }
 
@@ -93,12 +160,19 @@ impl ProxyServer {
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}creating the SQLite functions: {e}"))?;
         drop(client);
-        Ok(ProxyServer {
+        let server = ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
             postgres: Some(Arc::new(PostgresEngine::new(pool.clone(), &settings)?)),
             registry: Arc::new(Registry::with_postgres(pool, data_dir, unknown)),
             tx_sessions: Arc::new(DashMap::new()),
-        })
+            caller: None,
+            access: Arc::new(AccessPolicy::default()),
+        };
+        let recorded = server.registry.backfill_sqlite_files().await?;
+        if recorded > 0 {
+            tracing::info!(recorded, "recorded existing SQLite tenants in the registry");
+        }
+        Ok(server)
     }
 
     pub fn cached_tenant_count(&self) -> usize {
@@ -178,6 +252,40 @@ impl ProxyServer {
         self.sqlite.checkpoint_all().await;
     }
 
+    // Validates the tenant id and returns it resolved, with its engine,
+    // after the caller and maintenance checks for what the request does.
+    async fn engine_for_access(&self, tenant_id: &str, access: Access<'_>) -> Result<(TenantRef, &dyn Engine), String> {
+        let (t, engine) = self.engine_for(tenant_id).await?;
+        if self.is_admin() && tenant_id != self.access.control_plane_tenant {
+            return Err(format!("{ERR_FORBIDDEN}an admin caller reaches only {}", self.access.control_plane_tenant));
+        }
+        Self::check_maintenance(&t, access)?;
+        Ok((t, engine))
+    }
+
+    // A tenant being moved is read-only; an active window refuses writes, or
+    // everything when offline. The JSON says when it is expected to end.
+    fn check_maintenance(t: &TenantRef, access: Access<'_>) -> Result<(), String> {
+        let now = crate::util::now_millis() as i64;
+        let window = t.maintenance.as_ref().filter(|m| m.starts_at_ms <= now);
+        let mode = match (t.state.as_str(), window) {
+            (_, Some(m)) if m.mode == "offline" => "offline",
+            ("migrating", _) => "read_only",
+            (_, Some(_)) => "read_only",
+            _ => return Ok(()),
+        };
+        let refused = match access {
+            Access::Write => true,
+            Access::Read(sql) => mode == "offline" || !reads_only(sql),
+        };
+        if !refused {
+            return Ok(());
+        }
+        let body = serde_json::json!({ "mode": mode, "ends_at_ms": window.and_then(|m| m.ends_at_ms) });
+        metrics::counter!("proxydb_maintenance_refused_total", "mode" => mode).increment(1);
+        Err(format!("{ERR_TENANT_MAINTENANCE}{body}"))
+    }
+
     // Validates the tenant id and returns it resolved, with its engine.
     async fn engine_for(&self, tenant_id: &str) -> Result<(TenantRef, &dyn Engine), String> {
         validate_tenant_id(tenant_id)?;
@@ -241,7 +349,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<ResultSet, String> {
         let start = Instant::now();
         let result = async {
-            let (t, engine) = self.engine_for(&tenant_id).await?;
+            let (t, engine) = self.engine_for_access(&tenant_id, Access::Read(&sql)).await?;
             engine.query(&t, &sql, &params).await
         }
         .await;
@@ -257,7 +365,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<BatchResult, String> {
         let start = Instant::now();
         let result = async {
-            let (t, engine) = self.engine_for(&tenant_id).await?;
+            let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             if statements.is_empty() {
                 return Ok(BatchResult { results: vec![] });
             }
@@ -283,7 +391,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<ExecuteResult, String> {
         let start = Instant::now();
         let result = async {
-            let (t, engine) = self.engine_for(&tenant_id).await?;
+            let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             engine.execute(&t, &sql, &params).await
         }
         .await;
@@ -294,7 +402,7 @@ impl DatabaseProxy for ProxyServer {
     async fn begin_transaction(self, _ctx: context::Context, tenant_id: String) -> Result<String, String> {
         let start = Instant::now();
         let result = async {
-            let (t, engine) = self.engine_for(&tenant_id).await?;
+            let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             let tx = engine.begin(&t).await?;
             let tx_id = Uuid::new_v4().to_string();
             let session = Arc::new(TxSession {
@@ -371,7 +479,7 @@ impl DatabaseProxy for ProxyServer {
     async fn execute_script(self, _ctx: context::Context, tenant_id: String, sql: String) -> Result<(), String> {
         let start = Instant::now();
         let result = async {
-            let (t, engine) = self.engine_for(&tenant_id).await?;
+            let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             engine.script(&t, &sql).await
         }
         .await;
@@ -405,6 +513,53 @@ impl DatabaseProxy for ProxyServer {
         }
         .await;
         Self::finish_request("tenant_info", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    async fn tenant_status(self, _ctx: context::Context, tenant_id: String) -> Result<TenantStatus, String> {
+        let start = Instant::now();
+        let result = async {
+            let (t, _) = self.engine_for(&tenant_id).await?;
+            Ok(TenantStatus { backend: t.backend.as_str().to_string(), state: t.state.clone(), maintenance: t.maintenance.clone() })
+        }
+        .await;
+        Self::finish_request("tenant_status", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx, request), fields(tenant_id = %tenant_id))]
+    async fn set_maintenance(self, _ctx: context::Context, tenant_id: String, request: MaintenanceRequest) -> Result<(), String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            validate_tenant_id(&tenant_id)?;
+            if tenant_id == self.access.control_plane_tenant {
+                return Err(format!(
+                    "{ERR_VALIDATION}{tenant_id} is the control plane every sign-in reads; its window is a platform one (§8b)"
+                ));
+            }
+            self.registry.set_maintenance(&tenant_id, &request).await?;
+            tracing::warn!(actor = %request.actor, mode = %request.mode, reason = %request.reason, "maintenance set");
+            Ok(())
+        }
+        .await;
+        Self::finish_request("set_maintenance", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    async fn clear_maintenance(self, _ctx: context::Context, tenant_id: String, actor: String) -> Result<(), String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            let (t, _) = self.engine_for(&tenant_id).await?;
+            if t.state == "migrating" {
+                return Err(format!("{ERR_VALIDATION}{tenant_id} is being moved; cancel the move or let it finish first"));
+            }
+            self.registry.clear_maintenance(&tenant_id).await?;
+            tracing::warn!(%actor, "maintenance lifted");
+            Ok(())
+        }
+        .await;
+        Self::finish_request("clear_maintenance", result, start.elapsed())
     }
 }
 
