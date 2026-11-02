@@ -112,6 +112,17 @@ CREATE TABLE IF NOT EXISTS proxydb.tenant_maintenance (
   set_by      text NOT NULL,
   set_at      timestamptz NOT NULL DEFAULT now()
 );
+-- Moves between engines (§8a): one row per job, kept.
+CREATE TABLE IF NOT EXISTS proxydb.engine_migrations (
+  job_id      text PRIMARY KEY,
+  tenant_id   text NOT NULL,
+  target      text NOT NULL,
+  state       text NOT NULL CHECK (state IN ('running', 'done', 'failed', 'interrupted')),
+  report      jsonb,
+  error       text,
+  started_at  timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz
+);
 CREATE SCHEMA IF NOT EXISTS proxydb_fn;
 GRANT USAGE ON SCHEMA proxydb_fn TO PUBLIC;
 CREATE OR REPLACE FUNCTION proxydb_fn.proxydb_now_text() RETURNS text
@@ -179,6 +190,70 @@ impl Registry {
                 .map_err(|e| format!("{ERR_DB_CONNECT}backfilling {tenant}: {e}"))? as usize;
         }
         Ok(recorded)
+    }
+
+    /// The Postgres home for a tenant that has a registry row: its role and
+    /// schema, created if missing, and the coordinates to reach them. The
+    /// row's backend is untouched (the move switches it when it is done).
+    pub(crate) async fn create_pg_home(&self, tenant_id: &str) -> Result<TenantRef, String> {
+        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}moving a tenant needs the Postgres registry"))?;
+        let existing = lookup(pg, tenant_id).await?.ok_or_else(|| format!("{ERR_INVALID_TENANT}{tenant_id} has no registry row"))?;
+        let schema = existing.schema.clone();
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        client
+            .batch_execute(&format!(
+                "DO $$ BEGIN
+                   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{schema}') THEN
+                     CREATE ROLE \"{schema}\" NOLOGIN;
+                   END IF;
+                 END $$;
+                 GRANT \"{schema}\" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+                 CREATE SCHEMA IF NOT EXISTS \"{schema}\" AUTHORIZATION \"{schema}\";"
+            ))
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}creating {tenant_id}'s schema: {e}"))?;
+        Ok(TenantRef { backend: Backend::Postgres, ..existing })
+    }
+
+    /// Drops a tenant's Postgres schema: a failed or cancelled move, or the
+    /// other half of a move back.
+    pub(crate) async fn drop_pg_home(&self, tenant_id: &str) -> Result<(), String> {
+        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"))?;
+        let schema = schema_name(tenant_id);
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        // Nothing to drop if the move never got as far as making the role.
+        let has_role = client
+            .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&schema])
+            .await
+            .map_err(|e| crate::engine::postgres::pg_err(ERR_DB_CONNECT, e))?
+            .is_some();
+        if !has_role {
+            return Ok(());
+        }
+        let result = client
+            .batch_execute(&format!("BEGIN; SET LOCAL ROLE \"{schema}\"; DROP SCHEMA IF EXISTS \"{schema}\" CASCADE; COMMIT"))
+            .await;
+        if let Err(e) = result {
+            // A failed statement skips the rest of the batch, COMMIT included:
+            // end the transaction before the connection goes back to the pool.
+            let _ = client.batch_execute("ROLLBACK").await;
+            return Err(crate::engine::postgres::pg_err(&format!("{ERR_DB_CONNECT}dropping {tenant_id}'s schema: "), e));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn set_backend_state(&self, tenant_id: &str, backend: Backend, state: &str) -> Result<(), String> {
+        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"))?;
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        client
+            .execute(
+                "UPDATE proxydb.tenants SET backend = $2, state = $3 WHERE tenant_id = $1",
+                &[&tenant_id, &backend.as_str(), &state],
+            )
+            .await
+            .map_err(|e| crate::engine::postgres::pg_err(&format!("{ERR_DB_CONNECT}updating {tenant_id}: "), e))?;
+        self.forget(tenant_id);
+        Ok(())
     }
 
     /// Opens (or replaces) a tenant's maintenance window. The tenant must

@@ -14,6 +14,8 @@ pub mod registry;
 mod server;
 #[cfg(feature = "server")]
 mod util;
+#[cfg(feature = "server")]
+mod migrate;
 
 
 // ---------------------------------------------------------
@@ -173,6 +175,56 @@ pub struct MaintenanceRequest {
     pub actor: String,
 }
 
+/// What `works-core::pg_tenant_schema()` supplies for a move (§8a): the
+/// tables and indexes, then the views and triggers, for one schema version.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TargetSchema {
+    pub version: i64,
+    pub tables: String,
+    pub views: String,
+    pub triggers: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TableCopy {
+    pub table: String,
+    pub rows: u64,
+}
+
+/// What a move did, or would do.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MoveReport {
+    pub version: i64,
+    pub tables: Vec<TableCopy>,
+    pub rows: u64,
+    /// How long it took: for a preflight, the pause members would see.
+    pub millis: u64,
+    /// Anything that stops the move. Empty means it can go ahead.
+    pub blockers: Vec<String>,
+}
+
+/// A rehearsed move, and a fingerprint of the SQLite file it was made
+/// against: `engine_migrate` refuses if the file has changed since.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Preflight {
+    pub report: MoveReport,
+    pub preflight_hash: String,
+}
+
+/// A move's record (`proxydb.engine_migrations`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EngineJob {
+    pub job_id: String,
+    pub tenant_id: String,
+    pub target: String,
+    /// `running`, `done`, `failed` (blockers or an error) or `interrupted`.
+    pub state: String,
+    pub report: Option<MoveReport>,
+    pub error: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
 // ---------------------------------------------------------
 // 2. The RPC Contract
 // ---------------------------------------------------------
@@ -235,6 +287,11 @@ pub trait DatabaseProxy {
     // Admin callers only (PROXYDB_ADMIN_CLIENTS), on the Postgres registry.
     async fn set_maintenance(tenant_id: String, request: MaintenanceRequest) -> Result<(), String>;
     async fn clear_maintenance(tenant_id: String, actor: String) -> Result<(), String>;
+    // Moving a tenant between engines (§8a), admin callers only. The
+    // preflight rehearses the whole move and rolls it back.
+    async fn engine_preflight(tenant_id: String, target: String, schema: TargetSchema) -> Result<Preflight, String>;
+    async fn engine_migrate(tenant_id: String, target: String, schema: TargetSchema, preflight_hash: String) -> Result<String, String>;
+    async fn engine_job(job_id: String) -> Result<EngineJob, String>;
 }
 
 // ---------------------------------------------------------

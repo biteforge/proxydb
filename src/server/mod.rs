@@ -24,7 +24,8 @@ use crate::util::now_millis;
 use crate::engine::translate::reads_only;
 use crate::{
     validate_tenant_id, BatchResult, DatabaseProxy, DatabaseProxyRequest, DatabaseProxyResponse, ExecuteResult,
-    MaintenanceRequest, ProxyValue, ResultSet, TenantInfo, TenantStatus, ERR_DB_CONNECT, ERR_FORBIDDEN,
+    EngineJob, MaintenanceRequest, Preflight, ProxyValue, ResultSet, TargetSchema, TenantInfo, TenantStatus,
+    ERR_DB_CONNECT, ERR_FORBIDDEN,
     ERR_TENANT_MAINTENANCE, ERR_TX_NOT_FOUND, ERR_VALIDATION,
 };
 
@@ -115,6 +116,71 @@ impl ProxyServer {
         }
     }
 
+    pub(crate) fn registry_ref(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub(crate) fn postgres_ref(&self) -> Option<&PostgresEngine> {
+        self.postgres.as_deref()
+    }
+
+    pub(crate) fn sqlite_ref(&self) -> &SqliteEngine {
+        &self.sqlite
+    }
+
+    pub(crate) fn open_transactions_for(&self, tenant_id: &str) -> usize {
+        self.tx_sessions.iter().filter(|e| e.value().tenant_id == tenant_id).count()
+    }
+
+    pub(crate) async fn rollback_transactions_for(&self, tenant_id: &str) {
+        let ids: Vec<String> =
+            self.tx_sessions.iter().filter(|e| e.value().tenant_id == tenant_id).map(|e| e.key().clone()).collect();
+        for tx_id in &ids {
+            self.rollback_session(tx_id, "tenant frozen for a move").await;
+        }
+    }
+
+    // A move still `running` at boot was cut short by a restart: it never
+    // resumes. Its job fails as `interrupted`, its half-made Postgres schema
+    // goes, and the tenant is active on SQLite again (§8a).
+    async fn fail_interrupted_moves(&self) -> Result<(), String> {
+        let Some(pg) = self.postgres.as_ref() else { return Ok(()) };
+        let client = pg.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let rows = client
+            .query(
+                "UPDATE proxydb.engine_migrations SET state = 'interrupted', finished_at = now(),
+                        error = 'proxydb restarted during the move'
+                 WHERE state = 'running' RETURNING tenant_id",
+                &[],
+            )
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        for r in rows {
+            let tenant: String = r.get(0);
+            tracing::warn!(tenant_id = %tenant, "a move was interrupted by a restart; the tenant stays on SQLite");
+            let _ = self.registry.drop_pg_home(&tenant).await;
+            self.registry.set_backend_state(&tenant, Backend::Sqlite, "active").await?;
+        }
+        Ok(())
+    }
+
+    async fn record_job(&self, job: &EngineJob) -> Result<(), String> {
+        let pg = self.postgres.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no postgres"))?;
+        let client = pg.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let report = job.report.as_ref().map(|r| serde_json::to_value(r).unwrap_or_default());
+        client
+            .execute(
+                "INSERT INTO proxydb.engine_migrations (job_id, tenant_id, target, state, report, error, finished_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $4 = 'running' THEN NULL ELSE now() END)
+                 ON CONFLICT (job_id) DO UPDATE SET state = excluded.state, report = excluded.report,
+                    error = excluded.error, finished_at = excluded.finished_at",
+                &[&job.job_id, &job.tenant_id, &job.target, &job.state, &report, &job.error],
+            )
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}recording the job: {e}"))?;
+        Ok(())
+    }
+
     /// The same server, for a connection whose client is `caller`.
     pub fn for_caller(&self, caller: Option<String>) -> Self {
         let mut s = self.clone();
@@ -168,6 +234,7 @@ impl ProxyServer {
             caller: None,
             access: Arc::new(AccessPolicy::default()),
         };
+        server.fail_interrupted_moves().await?;
         let recorded = server.registry.backfill_sqlite_files().await?;
         if recorded > 0 {
             tracing::info!(recorded, "recorded existing SQLite tenants in the registry");
@@ -543,6 +610,123 @@ impl DatabaseProxy for ProxyServer {
         }
         .await;
         Self::finish_request("set_maintenance", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx, schema), fields(tenant_id = %tenant_id))]
+    async fn engine_preflight(
+        self,
+        _ctx: context::Context,
+        tenant_id: String,
+        target: String,
+        schema: TargetSchema,
+    ) -> Result<Preflight, String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            validate_tenant_id(&tenant_id)?;
+            if target != "postgres" {
+                return Err(format!("{ERR_VALIDATION}only moves to postgres are supported so far"));
+            }
+            let preflight_hash = self.sqlite_fingerprint(&tenant_id).await?;
+            let report = self.move_to_postgres(&tenant_id, &schema, false).await?;
+            Ok(Preflight { report, preflight_hash })
+        }
+        .await;
+        Self::finish_request("engine_preflight", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx, schema), fields(tenant_id = %tenant_id))]
+    async fn engine_migrate(
+        self,
+        _ctx: context::Context,
+        tenant_id: String,
+        target: String,
+        schema: TargetSchema,
+        preflight_hash: String,
+    ) -> Result<String, String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            validate_tenant_id(&tenant_id)?;
+            if target != "postgres" {
+                return Err(format!("{ERR_VALIDATION}only moves to postgres are supported so far"));
+            }
+            // The operator agreed to the preflight; anything written since is
+            // a different move.
+            if self.sqlite_fingerprint(&tenant_id).await? != preflight_hash {
+                return Err(format!("{ERR_VALIDATION}the tenant changed since its preflight; preflight it again"));
+            }
+            let job = EngineJob {
+                job_id: format!("mv_{}", Uuid::new_v4().simple()),
+                tenant_id: tenant_id.clone(),
+                target,
+                state: "running".into(),
+                report: None,
+                error: None,
+                started_at_ms: now_millis() as i64,
+                finished_at_ms: None,
+            };
+            self.record_job(&job).await?;
+            let server = self.clone();
+            let job_id = job.job_id.clone();
+            tokio::spawn(async move {
+                let outcome = server.move_to_postgres(&job.tenant_id, &schema, true).await;
+                let mut done = job;
+                match outcome {
+                    Ok(report) if report.blockers.is_empty() => {
+                        done.state = "done".into();
+                        done.report = Some(report);
+                    }
+                    Ok(report) => {
+                        done.state = "failed".into();
+                        done.error = Some(report.blockers.join("; "));
+                        done.report = Some(report);
+                    }
+                    Err(e) => {
+                        done.state = "failed".into();
+                        done.error = Some(e);
+                    }
+                }
+                if let Err(e) = server.record_job(&done).await {
+                    tracing::error!(error = %e, job_id = %done.job_id, "could not record a finished move");
+                }
+            });
+            Ok(job_id)
+        }
+        .await;
+        Self::finish_request("engine_migrate", result, start.elapsed())
+    }
+
+    #[tracing::instrument(skip(self, _ctx), fields(job_id = %job_id))]
+    async fn engine_job(self, _ctx: context::Context, job_id: String) -> Result<EngineJob, String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            let pg = self.postgres.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no postgres"))?;
+            let client = pg.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+            let row = client
+                .query_opt(
+                    "SELECT tenant_id, target, state, report, error, (extract(epoch FROM started_at) * 1000)::int8,
+                            (extract(epoch FROM finished_at) * 1000)::int8
+                     FROM proxydb.engine_migrations WHERE job_id = $1",
+                    &[&job_id],
+                )
+                .await
+                .map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?
+                .ok_or_else(|| format!("{ERR_VALIDATION}no move {job_id}"))?;
+            Ok(EngineJob {
+                job_id,
+                tenant_id: row.get(0),
+                target: row.get(1),
+                state: row.get(2),
+                report: row.get::<_, Option<serde_json::Value>>(3).and_then(|v| serde_json::from_value(v).ok()),
+                error: row.get(4),
+                started_at_ms: row.get(5),
+                finished_at_ms: row.get(6),
+            })
+        }
+        .await;
+        Self::finish_request("engine_job", result, start.elapsed())
     }
 
     #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]

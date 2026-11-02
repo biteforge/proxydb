@@ -134,7 +134,12 @@ impl SqliteEngine {
         self.db_path(tenant_id).exists()
     }
 
-    fn db_path(&self, tenant_id: &str) -> PathBuf {
+    /// Drops the tenant's cached connection, so its file can be renamed.
+    pub(crate) fn evict(&self, tenant_id: &str) {
+        self.connection_cache.remove(tenant_id);
+    }
+
+    pub(crate) fn db_path(&self, tenant_id: &str) -> PathBuf {
         self.data_dir.join(format!("{tenant_id}.db"))
     }
 

@@ -218,6 +218,10 @@ impl PostgresEngine {
         })
     }
 
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     fn fenced(&self) -> bool {
         !self.replicas.is_empty()
     }
@@ -446,7 +450,7 @@ impl Drop for Lease {
     }
 }
 
-fn pg_err(prefix: &str, e: tokio_postgres::Error) -> String {
+pub(crate) fn pg_err(prefix: &str, e: tokio_postgres::Error) -> String {
     match e.as_db_error() {
         Some(db) => format!("{prefix}{}", sqlite_wording(db).unwrap_or_else(|| db.message().to_string())),
         None => format!("{prefix}{e}"),
@@ -523,7 +527,7 @@ impl ToSql for Bound {
 }
 
 // SQLite prints a whole REAL as "1.0"; Rust prints "1".
-fn real_text(f: f64) -> String {
+pub(crate) fn real_text(f: f64) -> String {
     if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
         format!("{f:.1}")
     } else {
@@ -704,7 +708,7 @@ where
     }
 }
 
-async fn run_query(client: &Object, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
+pub(crate) async fn run_query(client: &Object, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
     let stmt = prepare(client, sql, params).await?;
     let bound = bind(&stmt, params)?;
     let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b as &(dyn ToSql + Sync)).collect();

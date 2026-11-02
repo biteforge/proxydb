@@ -52,6 +52,47 @@ pub struct MaintenanceRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TargetSchema {
+    pub version: i64,
+    pub tables: String,
+    pub views: String,
+    pub triggers: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TableCopy {
+    pub table: String,
+    pub rows: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MoveReport {
+    pub version: i64,
+    pub tables: Vec<TableCopy>,
+    pub rows: u64,
+    pub millis: u64,
+    pub blockers: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Preflight {
+    pub report: MoveReport,
+    pub preflight_hash: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EngineJob {
+    pub job_id: String,
+    pub tenant_id: String,
+    pub target: String,
+    pub state: String,
+    pub report: Option<MoveReport>,
+    pub error: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TenantInfo {
     pub backend: String,
     pub dialect: String,
@@ -121,6 +162,9 @@ pub trait DatabaseProxy {
     async fn tenant_status(tenant_id: String) -> Result<TenantStatus, String>;
     async fn set_maintenance(tenant_id: String, request: MaintenanceRequest) -> Result<(), String>;
     async fn clear_maintenance(tenant_id: String, actor: String) -> Result<(), String>;
+    async fn engine_preflight(tenant_id: String, target: String, schema: TargetSchema) -> Result<Preflight, String>;
+    async fn engine_migrate(tenant_id: String, target: String, schema: TargetSchema, preflight_hash: String) -> Result<String, String>;
+    async fn engine_job(job_id: String) -> Result<EngineJob, String>;
 }
 
 async fn run_query(

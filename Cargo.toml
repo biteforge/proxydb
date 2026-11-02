@@ -78,6 +78,11 @@ server = [
 pg-tests = ["server"]
 
 [[bin]]
+name = "proxydb-migrate"
+path = "src/bin/migrate.rs"
+required-features = ["server"]
+
+[[bin]]
 name = "proxydb-client-transaction-example"
 path = "sample/client/transaction_example.rs"
 
