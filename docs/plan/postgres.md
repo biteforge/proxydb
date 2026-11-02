@@ -112,6 +112,17 @@ CREATE TABLE proxydb.tenants (
   state       text NOT NULL,              -- 'active' | 'migrating' | 'suspended'
   created_at  timestamptz NOT NULL DEFAULT now()
 );
+
+-- Maintenance set by an operator (§8b). At most one window per tenant.
+CREATE TABLE proxydb.tenant_maintenance (
+  tenant_id   text PRIMARY KEY REFERENCES proxydb.tenants,
+  mode        text NOT NULL,              -- 'read_only' | 'offline'
+  starts_at   timestamptz NOT NULL,       -- in the future = announced, not yet enforced
+  ends_at     timestamptz,                -- what members are told; never lifts it by itself
+  reason      text NOT NULL,              -- for operators; never shown to members
+  set_by      text NOT NULL,              -- operator id from works-admin
+  set_at      timestamptz NOT NULL DEFAULT now()
+);
 ```
 
 The registry is authoritative for the `postgres` backend. While both engines
@@ -560,8 +571,8 @@ soon as the works-server change ships. With it off, an unknown tenant gets
 **Moving one existing tenant from SQLite to Postgres** uses
 `proxydb-migrate --tenant <id>`, a new binary in this crate:
 
-1. Set registry `state='migrating'`. Writes for that tenant then fail with a
-   new, retriable `ERR_TENANT_MIGRATING` prefix. Reads still go to SQLite. Take
+1. Set registry `state='migrating'`. Writes for that tenant then fail with the
+   retriable `ERR_TENANT_MAINTENANCE` prefix (§8b). Reads still go to SQLite. Take
    a checkpoint of the SQLite file.
 2. Provision the schema and apply the pg baseline plus every later pg
    migration, **up to the version the SQLite file has recorded**. Refuse to
@@ -654,9 +665,12 @@ preflight ─▶ queued ─▶ freezing ─▶ copying ─▶ verifying ─▶ s
 - **One job per tenant, and `PROXYDB_MIGRATE_CONCURRENCY` (default 1) across
   tenants.** A second request for the same tenant gets the running job's id.
 - **Freezing** sets the registry state to `migrating`. New writes then get
-  `ERR_TENANT_MIGRATING`. Transactions already open get
+  `ERR_TENANT_MAINTENANCE`. Transactions already open get
   `PROXYDB_MIGRATE_DRAIN_SECS` (30) to finish, after which they are rolled
-  back. Reads continue against the source throughout.
+  back. Reads continue against the source throughout. **If the tenant is
+  already in operator maintenance (§8b)**, freezing has nothing to do, and
+  finishing the job does not lift that maintenance. It stays on until an
+  operator lifts it.
 - **Copying and verifying** are §8 steps 2–5, unchanged.
 - **Job state is stored** in `proxydb.engine_migrations` on the target
   cluster, one row per job, with a row per step. If proxydb restarts mid-job,
@@ -669,19 +683,9 @@ preflight ─▶ queued ─▶ freezing ─▶ copying ─▶ verifying ─▶ s
 
 ### What members see
 
-While a tenant is frozen, its members can read but not write. The
-`ERR_TENANT_MIGRATING` prefix travels through `ProxyDbProvider` like any
-`ERR_*`. In works-core it becomes a coded error (`error_codes.rs`,
-`TENANT_MAINTENANCE`), which works-server returns as a retriable GraphQL
-error. works-ui shows "This workspace is being upgraded. Changes will be
-possible again in a minute." / "Ruang kerja ini sedang ditingkatkan.
-Perubahan bisa dilakukan lagi dalam semenit.", with keys in both locales
-(parity check). This is one of the few errors the client translates, because
-it is coded rather than free text.
-
-works-consumer treats the error as **retriable**: it does not `XACK`, so the
-message is redelivered after the freeze. The workflow dispatch is therefore
-delayed, not lost. A test covers this.
+A migration's freeze is maintenance in read-only mode that proxydb starts
+and stops by itself. Members see exactly what §8b describes: the same error,
+the same banner and the same retry behaviour.
 
 ### works-admin: the operation
 
@@ -732,6 +736,137 @@ databases in the `catalog::audited` order.
 - **No batch tool in v1.** Moving tenants one at a time, sorted by size, is
   the rollout (Phase 5). A batch would be a loop over the same
   preview-and-commit, added once single moves have a track record.
+- **The preview shows the tenant's maintenance status** (§8b), and suggests
+  setting it when the estimated pause is longer than a minute or the tenant
+  has members online.
+
+---
+
+## 8b. Maintenance mode for one tenant
+
+A migration's own freeze lasts only as long as the copy. Operators also need
+to **put one tenant into maintenance by hand**, for three reasons:
+
+- to announce the window before it starts;
+- to keep the tenant still across the migration *and* the checks afterwards;
+- to hold a tenant still while something is investigated.
+
+They do this from works-admin. **proxydb enforces it**, because it is the one
+place every writer goes through: works-server, works-consumer, works-auction's
+settlement and anything added later. A flag that only works-server checked
+would let the consumer keep writing.
+
+### Modes
+
+| Mode | Reads | Writes | Members see |
+|---|---|---|---|
+| `read_only` (default) | allowed | refused with `ERR_TENANT_MAINTENANCE` | the app works, a banner says changes are paused, and save buttons show the message |
+| `offline` | refused with `ERR_TENANT_MAINTENANCE` | refused | a full-page maintenance screen instead of the app |
+
+A migration needs only `read_only`. `offline` is for when reads would be wrong,
+for example while a rollback copies data back, or during an incident. That
+makes it the graver of the two (see the permissions below).
+
+### How proxydb enforces it
+
+- **The check is engine-independent.** `ProxyServer` runs it before
+  dispatching to an engine, so it works the same for a tenant still on SQLite.
+  This requires **every tenant to have a registry row**: Phase 4 backfills a
+  `backend='sqlite'` row for each existing file, after which "no row" means
+  unknown tenant, not SQLite.
+- **The window is enforced when it is active, `starts_at <= now()`.**
+  Before that the window is only announced. No scheduler is needed: proxydb
+  compares the time on each request against its cached registry row.
+- **What counts as a write in `read_only`:** `execute`, `execute_batch`,
+  `execute_script`, `begin_transaction`, and an `execute_query` that fails the
+  non-`SELECT` guard (§4). works-core opens transactions in order to write, so
+  refusing `begin_transaction` is the right cut.
+- **What happens to transactions already open** when the window starts: they
+  get the drain period (`PROXYDB_MIGRATE_DRAIN_SECS`, 30 s) to commit, then are
+  rolled back, the same as the migration freeze.
+- **Setting or lifting maintenance takes effect at once.** It invalidates the
+  registry cache in the same process. If proxydb is later scaled out, the
+  change is broadcast with `NOTIFY proxydb_registry`.
+- **`works-main-db` cannot be put into maintenance.** It is the control plane
+  every tenant's sign-in reads. proxydb refuses this, and works-admin does not
+  offer it.
+- **Migration jobs are exempt.** A job's own connections bypass the check. No
+  other caller does: works-admin has no data access to tenants anyway (§8a).
+
+**The error.** It is one prefix, `ERR_TENANT_MAINTENANCE`, followed by a small
+JSON body: `{"mode":"read_only","ends_at":"2026-11-03T22:30:00Z"}`. A migration
+freeze sends the same prefix with `ends_at` set to the estimate. In works-core
+it becomes the coded error `TENANT_MAINTENANCE` (`error_codes.rs`), carrying
+`ends_at`.
+
+### Admin RPCs (appended; admin callers only, §8a)
+
+| RPC | Does |
+|---|---|
+| `set_maintenance(tenant, mode, starts_at, ends_at, reason, actor)` | Creates or replaces the window. Refuses `works-main-db`, a `starts_at` in the past by more than a minute (use now), and an `ends_at` earlier than `starts_at` |
+| `clear_maintenance(tenant, actor)` | Lifts it. Refused while a migration job for that tenant is between `freezing` and `switching`; cancel the job, or wait for it to finish |
+| `tenant_info(tenant)` | Already planned (§3). It gains `state`, plus `maintenance: {mode, starts_at, ends_at}` without the reason or who set it. It stays open to service callers, because works-server needs it for the banner |
+
+### What members see (works-server, works-ui, works-web)
+
+- **Status query.** works-server adds `Query.workspaceStatus { maintenance {
+  mode, startsAt, endsAt } }`. It is readable by any signed-in member of the
+  tenant and backed by `tenant_info`, cached for 15 s. works-web polls it every
+  60 s, and also immediately after any `TENANT_MAINTENANCE` error.
+- **Announced (`starts_at` in the future):** a dismissible banner, "Scheduled
+  maintenance on 3 Nov, 22:00–22:30. Changes will be paused." /
+  "Pemeliharaan terjadwal 3 Nov, 22.00–22.30. Perubahan akan dijeda."
+  Times are in the company's time zone, following the formatting rule that
+  dates follow the business rather than the reader.
+- **Active, `read_only`:** a banner that cannot be dismissed, "Changes are
+  paused for maintenance until about 22:30." / "Perubahan dijeda untuk
+  pemeliharaan hingga sekitar 22.30." Save actions get the same text as the
+  error toast. Without `ends_at`, the banner says "for a short while" / "untuk
+  sementara".
+- **Active, `offline`:** works-web replaces the app with a maintenance page,
+  using the same text and the end time, and checks again every 30 s.
+- **Fixed text only.** Operators pick the mode and the times. There is **no
+  free-text message to members**: it would need translating, and copy from
+  works-admin would bypass the glossary. The `reason` stays internal.
+- Keys go into `works-ui/src/lib/i18n/locales/{en,id}/` and pass the parity
+  check.
+
+**works-consumer** treats `TENANT_MAINTENANCE` as retriable. It does not
+`XACK`, and redelivery waits until `ends_at` (or 60 s if there is none), so a
+long window does not make it retry in a tight loop. Dispatches are delayed,
+not lost. **works-auction** refuses bids on lots of a tenant in maintenance,
+with the same coded error. A live sale is not started into an announced window,
+and the Sales page warns about it.
+
+### works-admin
+
+| | HTTP | MCP tool | Permission | Tier |
+|---|---|---|---|---|
+| See a tenant's maintenance status | `GET /tenants/{id}/maintenance` | `tenant_maintenance` | `tenant.read` | read |
+| Set or schedule `read_only` | `PUT /tenants/{id}/maintenance` `{mode:"read_only", starts_at?, ends_at?, reason}` | `set_tenant_maintenance` | `tenant.maintenance` | write |
+| Set or schedule `offline` | the same, with `mode:"offline"` and a `preview_token` from `POST …/maintenance/preview` | `preview_…` / `set_tenant_maintenance` | `tenant.maintenance.offline` | **grave** |
+| Lift it | `DELETE /tenants/{id}/maintenance` | `lift_tenant_maintenance` | `tenant.maintenance` | write |
+| List every tenant in maintenance, or with a window announced | `GET /tenants?maintenance=active\|scheduled` | `list_tenants` filter | `tenant.read` | read |
+
+- **Audit** follows the `catalog::audited` order: `attempted` before the RPC,
+  then `applied` or `failed`. The audit row keeps the `reason`, which proxydb
+  stores too.
+- **Forgotten windows get flagged.** works-admin's reconciler (§8a) also lists
+  tenants whose `ends_at` passed more than 15 minutes ago and are still in
+  maintenance, and it logs a warning each time. Maintenance never lifts itself
+  when `ends_at` passes, because lifting while a migration's checks are
+  unfinished is worse than a late lift.
+- **The recommended migration flow** for any tenant whose pause would be
+  noticeable:
+  1. schedule `read_only` maintenance a day ahead, so members see the banner;
+  2. when the window starts, preview and start the migration (§8a);
+  3. watch the job;
+  4. after it finishes, check the tenant: proxydb's verification report, and a
+     sign-in as a test member if one exists;
+  5. lift the maintenance.
+
+  If the checks fail, roll back while the tenant is still in maintenance,
+  switching to `offline` for the duration of the rollback.
 
 ---
 
@@ -804,7 +939,15 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 - [ ] `proxydb::migrate` library: copy, verify, switch and rollback, used by both the `proxydb-migrate` CLI and the job runner (§8, §8a)
 - [ ] Caller identity from the client certificate's URI SAN, `PROXYDB_ADMIN_CLIENTS`, `ERR_FORBIDDEN`, and works-admin's certificate limited to `works-main-db` for data RPCs. Tests: works-server's certificate is refused by `engine_migrate`; works-admin's certificate is refused by `execute_query` on a tenant
 - [ ] Admin RPCs (`engine_preflight`, `engine_migrate`, `engine_job`, `engine_cancel`, `engine_rollback`) appended, plus the `proxydb.engine_migrations` job table. Tests: a restart mid-copy fails the job and the tenant is back on SQLite; `preflight_hash` drift is refused; a `numeric` overflow blocks the move
-- [ ] `ERR_TENANT_MIGRATING` → works-core `TENANT_MAINTENANCE` → works-server retriable error → works-ui message in `en` and `id`. works-consumer redelivers rather than acks
+- [ ] Registry backfill: a `backend='sqlite'` row for every existing tenant file, after which a missing row is an unknown tenant
+- [ ] Maintenance (§8b): the `proxydb.tenant_maintenance` table, the check in `ProxyServer`, `set_maintenance`/`clear_maintenance`, and `tenant_info` extended. Tests:
+  - `read_only` refuses `execute` and `begin_transaction` but answers `SELECT`; `offline` refuses both;
+  - a future `starts_at` is not enforced until it arrives;
+  - `works-main-db` is refused;
+  - lifting is refused mid-migration;
+  - a SQLite tenant is enforced the same way
+- [ ] `ERR_TENANT_MAINTENANCE` → works-core `TENANT_MAINTENANCE` (with `ends_at`) → works-server retriable error plus `Query.workspaceStatus` → works-ui banner, error text and offline page, in `en` and `id`. works-consumer redelivers at `ends_at` rather than acking; works-auction refuses bids. works-web spec `tests/specs/maintenance.e2e.js`: banner for an announced window, save refused in `read_only`, offline page
+- [ ] works-admin: `tenant.maintenance` and `tenant.maintenance.offline` in `access::CATALOG`, the endpoints and MCP tools in §8b, and the overdue-window flag in the reconciler
 - [ ] works-admin (its own plan, Phase 1b's tenant operations): the endpoints and MCP tools in §8a, `tenant.engine.migrate`/`tenant.engine.rollback`, preview tokens, the audit reconciler, and the proxydb `rev` bump. `tests/tenant_engine.rs` posts through the real router against an in-process `ProxyServer` with both engines, and `scripts/e2e.py` walks a move on the compose stack
 - [ ] The compose stack gains `postgres-primary` and `postgres-replica` services; works-server's `## Docker for testing` documents them
 - [ ] works-web `npm run test:e2e` green with `PROXYDB_ENGINES=postgres`, plus the full-stack flows (register, onboarding, invite staff, tenant switch)
@@ -828,6 +971,8 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 | A value exceeds the declared `numeric(p,s)`, which SQLite accepted silently | `proxydb-migrate` checks before copying and refuses the tenant, listing the rows. Bump the precision with a pg migration first |
 | Any service certificate could start a migration | Admin RPCs check the caller's certificate identity against `PROXYDB_ADMIN_CLIENTS`, which is empty by default. works-admin's certificate cannot read tenant data |
 | An operator moves the wrong tenant, or moves one at a bad moment | Preview names the tenant, owner, members and the pause. The token is bound to that preflight. Cancel works until the switch, and a rollback within the window |
+| Maintenance is forgotten and a tenant stays read-only | Lifting is always explicit, but works-admin flags every window 15 minutes past its `ends_at`. Members always see that changes are paused, so it does not fail silently |
+| Maintenance set only in the app layer lets a background writer through | It is enforced in proxydb, below works-server, works-consumer and works-auction alike |
 | proxydb dies mid-migration | The job fails at boot. The target is dropped and the tenant is back on its source. It never resumes |
 | An old client receives `ProxyValue::Decimal` | The variant is appended last, and the providers ship (Phase 2) before any tenant moves (Phase 5) |
 | Money differs between engines | It cannot: money is `INTEGER` minor units on SQLite and `bigint` on Postgres, and the arithmetic is `i64` in Rust. Only non-money quantities are doubles. The hash chain is still verified after each tenant moves |
