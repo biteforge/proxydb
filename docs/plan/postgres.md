@@ -23,8 +23,23 @@ This plan adds a **PostgreSQL engine** next to the SQLite one. It covers:
   replicas, and reads that still see the tenant's own recent writes;
 - a path for moving existing tenants across one at a time.
 
-The tarpc contract (`DatabaseProxy`) stays wire-compatible. works-server and
-works-consumer keep their `ProxyDbProvider`.
+The tarpc contract (`DatabaseProxy`) stays wire-compatible. **Six crates
+depend on proxydb, all pinned at the same rev (`d4f7023`), and each owns its
+own copy of the value conversions**, as works-core intends:
+
+| Crate | Reaches | Owns |
+|---|---|---|
+| works-server | every tenant, plus `works-main-db` | `src/db/` `ProxyDbProvider` |
+| works-consumer | every tenant, plus `works-main-db` | `src/db/` `ProxyDbProvider` |
+| works-auction | `works-main-db` and tenants | `src/proxydb.rs` |
+| works-payment | `works-main-db` | `src/proxydb.rs` |
+| works-admin | `works-main-db` only | `src/control_plane.rs` |
+| works-core (`test-support`) | in-process `ProxyServer` in its tests | `src/db/proxydb_backend.rs` |
+
+works-desktop does not use proxydb, but it matches on `DbValue` in its own
+Turso provider, so a new `DbValue` variant reaches it too (§6a). Wherever this
+plan says "the providers", it means **all six, plus works-desktop's
+`DbValue` match**.
 
 ### Constraints that shape everything below
 
@@ -101,11 +116,18 @@ queries and still pools connections. The registry's `cluster` column is the
 escape hatch at the scale ceiling. Moving a tenant between clusters works the
 same way as moving it from SQLite to Postgres (§8).
 
-**Control plane.** A `proxydb` schema in each cluster holds:
+**Control plane.** The registry has **one home**: the `proxydb` schema on the
+cluster named by `PROXYDB_PG_REGISTRY_URL`, which defaults to the `default`
+cluster's primary. Other clusters hold only tenant schemas and the
+`proxydb_fn` function schema (§6). Each proxydb process loads the registry at
+boot and keeps it in a cache that `NOTIFY proxydb_registry` invalidates. A
+tenant's `cluster` therefore always resolves, even when the tenant is not on
+the registry's own cluster.
 
 ```sql
 CREATE TABLE proxydb.tenants (
   tenant_id   text PRIMARY KEY,           -- validate_tenant_id allowlist
+  lock_key    bigint GENERATED ALWAYS AS IDENTITY UNIQUE, -- §7, collision-free
   schema_name text NOT NULL UNIQUE,       -- 't_' || tenant_id, '-' -> '_'
   backend     text NOT NULL,              -- 'sqlite' | 'postgres'
   cluster     text NOT NULL DEFAULT 'default',
@@ -125,9 +147,10 @@ CREATE TABLE proxydb.tenant_maintenance (
 );
 ```
 
-The registry is authoritative for the `postgres` backend. While both engines
-run, a missing row means "SQLite file, the behaviour today", so existing
-tenants keep working on day one. `works-main-db` (`main_db::MAIN_DB_TENANT_ID`,
+Until the Phase 4 backfill, a missing row means "SQLite file, the behaviour
+today", so existing tenants keep working on day one. **After the backfill
+every tenant has a row**, a missing row means an unknown tenant, and the
+registry is authoritative for both engines (§8b depends on this). `works-main-db` (`main_db::MAIN_DB_TENANT_ID`,
 the control-plane tenant) is a tenant like any other and gets a schema.
 
 **Roles.** proxydb connects as an owner role per cluster. Tenant schemas are
@@ -332,7 +355,7 @@ works-core will not be converted in one release, so the Postgres engine
 | Rewrite | How |
 |---|---|
 | `?` → `$n` | a tokenizer that skips `'…'`, `"…"` and comments. This one is always on and never removed |
-| `INSERT OR IGNORE` / `OR REPLACE` | AST rewrite with `sqlparser` (SQLite dialect in, PostgreSQL dialect out). `OR REPLACE` needs the conflict target: take it from the registry's cached primary key and unique-index metadata for the table |
+| `INSERT OR IGNORE` / `OR REPLACE` | AST rewrite with `sqlparser` (SQLite dialect in, PostgreSQL dialect out). `OR REPLACE` needs the conflict target, taken from the cached primary-key and unique-index metadata for the table. **Its semantics differ**: SQLite's `REPLACE` deletes the old row and inserts a new one, so every column the statement omits goes back to its default. `DO UPDATE` keeps those columns. So the rewrite is `DO UPDATE SET` every inserted column `= excluded.col` **and every omitted non-key column `= DEFAULT`**. A test runs all 14 `OR REPLACE` sites on both engines and compares the rows |
 | `strftime(fmt, x)` | map the formats works-core actually uses (`%Y-%m-%d`, `%Y-%m`, `%Y`, `%H:%M`, `%s`, `%w`, …) to `to_char`/`extract`. An unknown format is an **error**, not a pass-through |
 | `date(x[, mods])`, `datetime(x[, mods])`, `julianday(x)` | map to `to_char((x)::timestamp + interval …, 'YYYY-MM-DD[ HH24:MI:SS]')` and an epoch difference. The modifiers used are `'now'`, `'±N days'`, `'start of month'`, `'+N seconds'` and `'localtime'`; the last is not used, so it errors |
 | `IFNULL` | `COALESCE` |
@@ -346,6 +369,33 @@ burn-down chart: once works-core is portable it reads zero, and the AST rules
 are deleted. The placeholder rewrite stays. A statement that fails to parse is
 sent as-is and counted as `proxydb_translate_passthrough_total`. Postgres then
 returns a `ERR_SQL` error that names it.
+
+### Session and database settings that keep SQLite's behaviour
+
+Postgres differs from SQLite in ways that no SQL rewrite catches. Every one of
+the following is set explicitly:
+
+| Setting | Value | Why |
+|---|---|---|
+| Database collation | `CREATE DATABASE … LC_COLLATE 'C' LC_CTYPE 'C'` (or `ICU` `und-x-icu` with `deterministic=true`, which is checked to order the same) | SQLite compares text with `BINARY`, byte by byte. A locale collation such as `en_US.UTF-8` sorts `"apple"` before `"Banana"` and ignores punctuation, so 406 `ORDER BY`s and every unique text index would behave differently. With `C`, `ORDER BY name` returns what it returns today |
+| `TimeZone` | `UTC`, set on every connection checkout | `date('now')` and `current_timestamp` are UTC in SQLite. works-core already shifts to the tenant's zone itself (`transactions::tenant_today`). A session in local time would move every "today" |
+| `search_path` | `t_<tenant>, proxydb_fn` | the tenant's tables, then the helper functions (`proxydb_now_text()` and friends, §6), and nothing else. Not `public` |
+| `statement_timeout`, `idle_in_transaction_session_timeout` | see §3 and §7 | |
+| `standard_conforming_strings` | `on` (the default, asserted at boot) | SQLite treats a backslash as an ordinary character, and so does Postgres with this on |
+
+Two query shapes that SQLite accepts and Postgres refuses are caught by the
+suite (Phase 2), not by the translator, because fixing them means choosing
+what the query meant:
+
+- **A bare column in an aggregate query.** SQLite allows a `SELECT` column
+  that is neither aggregated nor in the `GROUP BY`; Postgres errors with
+  `42803`. There are 36 `GROUP BY` sites in works-core. Each one is fixed by
+  hand in the portable form, adding the column to `GROUP BY` or wrapping it in
+  `MIN()`/`MAX()` where it was functionally dependent.
+- **Comparing text with an integer column.** SQLite's type affinity converts;
+  Postgres errors with `42883`. Parameters are handled by the coercion below,
+  but a column compared with a column of the other type is fixed in works-core
+  with an explicit `CAST`.
 
 ### Type coercion at bind time
 
@@ -362,6 +412,14 @@ Postgres inferred, and converts each `ProxyValue` to that type:
 | bool | `!= 0` | — | `'0'/'1'/'true'/'false'` | NULL |
 | bytea | — | — | — | NULL |
 | unknown / text-ish | as text | as text | as text | NULL |
+
+**When Postgres cannot infer a parameter's type**, for example `SELECT ?`,
+`? IS NULL` or `COALESCE(?, ?)`, `prepare` fails with `42P18`. The engine then
+re-prepares once with casts taken from the values supplied: `$n::bigint` for
+`Integer`, `::numeric` for `Real`/`Decimal`, `::text` for `Text`, `::bytea` for
+`Blob`, and `::text` for `Null`. It caches that variant under the same key plus
+the cast signature. A counter, `proxydb_param_cast_fallback_total`, lists these
+statements so works-core can add the cast itself.
 
 The conversion back to `ProxyValue` mirrors this:
 
@@ -410,12 +468,22 @@ the same files.
    - `DECIMAL(p,s)` / `NUMERIC(p,s)` → `numeric(p,s)`, using the precision the
      SQLite DDL already declares (SQLite ignores it); `REAL` → `numeric` with a
      chosen precision. **No column is `double precision`.** §6a lists them;
+   - `BOOLEAN` (82 columns, such as `is_active BOOLEAN DEFAULT 1`) →
+     **`smallint CHECK (col IN (0, 1))`**, not Postgres `boolean`. works-core
+     writes and compares these as integers (`WHERE is_active = 1`,
+     `DEFAULT 1`), and `boolean = integer` has no operator in Postgres. The
+     `CHECK` keeps SQLite's 0/1 convention honest. A move to real booleans
+     would be a works-core-wide change, out of scope;
+   - `TIMESTAMP` (466 columns) and `DATE` (25) → **`text`**, as point 2
+     explains, keeping SQLite's stored form;
    - `TEXT` → `text`;
    - `BLOB` → `bytea`;
    - `INTEGER PRIMARY KEY` → `bigint GENERATED BY DEFAULT AS IDENTITY`.
 2. **Timestamps stay `text`.** The default is
    `to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`, wrapped as
-   `proxydb_now_text()` in `public`. That is byte-identical to SQLite's
+   `proxydb_now_text()` in the `proxydb_fn` schema. That schema holds only
+   functions, is on every `search_path` after the tenant's schema, and is
+   created once per cluster. That is byte-identical to SQLite's
    `current_timestamp`, so the stored values match:
    - text comparisons and `ORDER BY created_at` keep working;
    - hash chains carry over unchanged;
@@ -480,8 +548,10 @@ through as a float. The same check covers every new pg migration.
   **`Decimal(String)`** variant, appended last so that existing variants keep
   their bincode discriminants. It holds Postgres's canonical text. The SQLite
   engine never produces it. Clients built before this change cannot decode
-  it, so works-server and works-consumer must ship the new provider before any
-  tenant is on Postgres. Phase 2 lands before Phase 5, which enforces that.
+  it, and **every `SUM` returns one**, so all six providers (Context) must
+  ship the mapping before any tenant is on Postgres, including works-admin,
+  works-payment and works-auction, which read `works-main-db`. Phase 2 lands
+  before Phase 5, and Phase 5's first gate checks all six revs.
 - **works-core reads them losslessly.** `DbValue` gains `Decimal(String)`,
   and `FromDbValue` accepts it in three places:
   - **`f64`** parses it, so all 471 existing `f64` reads keep compiling.
@@ -505,6 +575,7 @@ through as a float. The same check covers every new pg migration.
 | `ROUND(x, n)` | half away from zero | numeric: half away from zero (matches). Double would have been banker's rounding, a mismatch avoided by not using double | none |
 | `x / y` with both decimal | float result | exact, with a scale Postgres derives | wrap in `ROUND(…, s)` wherever the result is stored. A test asserts the stored scale |
 | Value larger than `p,s` allows | stored anyway | `22003 numeric field overflow` | mapped to `ERR_SQL`. `proxydb-migrate` checks every value against its column's `p,s` **before** copying, and refuses the tenant with a list of offending rows. A precision bump is a pg migration |
+| `SUM(x)` over a `bigint` column, which covers most of the 362 `SUM` sites, money included | integer | **`numeric`** (Postgres widens to avoid overflow); `AVG` is numeric too | arrives as `Decimal` with no fraction. `i64` accepts it (above), so `get::<i64>` on a money sum keeps working. A test sums a money column on both engines and reads it as `i64` |
 | `typeof(x) = 'real'` | works | no `typeof` | `pg_typeof`; grep finds none today |
 
 ### Desktop and SQLite
@@ -522,7 +593,12 @@ and one written on Postgres hold the same value.
 
 - `begin_transaction` checks out a **primary** connection, sets
   `search_path`, and runs `BEGIN ISOLATION LEVEL READ COMMITTED`. It then runs
-  **`SELECT pg_advisory_xact_lock(hashtext('proxydb:' || $tenant))`**.
+  **`SELECT pg_advisory_xact_lock(7340, $lock_key::int)`**, where `7340` is
+proxydb's lock namespace and `lock_key` is the tenant's registry identity
+(§2). A hash of the tenant id could collide and serialize two unrelated
+tenants; an identity cannot. The two-integer form leaves room for other users
+of advisory locks. (`lock_key` stays below 2³¹; at that point, switch to the
+one-`bigint` form.)
 
   That lock is the Postgres equivalent of `BEGIN IMMEDIATE`. Write
   transactions for one tenant serialize, exactly as they do today, so these
@@ -534,9 +610,11 @@ and one written on Postgres hold the same value.
 
   Other tenants are unaffected. Readers are never blocked, because the lock
   only serializes writers.
-- `execute_batch` and single-statement `execute` take the same lock inside
-  their implicit transaction. The lock costs one extra round trip per write
-  and nothing per read.
+- `execute_batch` and single-statement `execute` take the same lock, which
+  needs an explicit transaction: `BEGIN; SELECT pg_advisory_xact_lock(…);
+  <statement>; COMMIT`. This is sent **pipelined** (tokio-postgres pipelines
+  queries issued concurrently on one connection), so it costs about one
+  network round trip rather than four. Reads take no lock.
 - **Relaxing it** is a later, per-path decision, not part of this plan. For
   example, `generate_sequenced_no` could move to a per-prefix counter table
   updated with `UPDATE … RETURNING` and skip the tenant lock. Lock-wait time
@@ -598,9 +676,12 @@ soon as the works-server change ships. With it off, an unknown tenant gets
 (`--to sqlite`). Writes made after the move are copied back too, so the
 rollback window is real and not just "restore an old file".
 
-Downtime is per tenant and lasts as long as the copy takes. The largest tenant
-today is a few hundred MB, so expect seconds to a minute. That needs no
-logical replication or dual-write machinery.
+Downtime is per tenant and lasts as long as the copy takes. **The production
+sizes have not been measured yet** (open question 2). The largest local tenant
+is 25 MB, which copies in seconds. Below about 1 GB, the pause stays under a
+minute and needs no logical replication or dual-write machinery. The
+preflight (§8a) estimates each tenant's pause from measured throughput before
+anyone commits.
 
 ---
 
@@ -787,9 +868,15 @@ makes it the graver of the two (see the permissions below).
 - **Setting or lifting maintenance takes effect at once.** It invalidates the
   registry cache in the same process. If proxydb is later scaled out, the
   change is broadcast with `NOTIFY proxydb_registry`.
-- **`works-main-db` cannot be put into maintenance.** It is the control plane
-  every tenant's sign-in reads. proxydb refuses this, and works-admin does not
-  offer it.
+- **`works-main-db` cannot be put into per-tenant maintenance.** It is the
+  control plane that every tenant's sign-in reads and writes (sessions,
+  refresh tokens), and that works-payment, works-auction and works-admin
+  depend on. Freezing it is a **platform** outage, not a tenant's. Its move is
+  therefore a separate, announced platform window (Phase 5, last step):
+  - it is done with `proxydb-migrate` by an engineer, not from works-admin;
+  - works-web shows the platform banner (`Query.platformStatus`, the same
+    copy as `workspaceStatus`) for the whole window;
+  - it happens only after every other tenant has moved cleanly.
 - **Migration jobs are exempt.** A job's own connections bypass the check. No
   other caller does: works-admin has no data access to tenants anyway (§8a).
 
@@ -891,12 +978,38 @@ optional, so a lost replica degrades the service without failing it.
 
 ## 10. Phases
 
-Each phase ships on its own. SQLite stays the default until Phase 5.
+Each phase ships on its own. SQLite stays the default until Phase 5. Sizes
+are rough estimates for one engineer who knows the code, given to show where
+the weight is. They are not commitments.
+
+| Phase | Size | Depends on | Repos |
+|---|---|---|---|
+| 0 Engine seam | 2–3 days | — | proxydb |
+| 1 Postgres engine | 1.5–2 weeks | 0 | proxydb |
+| 2 works-core on Postgres | **4–6 weeks**, most of it running the suite and fixing what fails | 1 | works-core, proxydb, all six providers, works-desktop |
+| 3 Read/write split | 1 week | 1 (2 for the stack tests) | proxydb |
+| 4 Tooling, maintenance, works-admin | 3–4 weeks | 2 | proxydb, works-core, works-server, works-consumer, works-auction, works-ui, works-web, works-admin |
+| 5 Rollout | 2–4 weeks of calendar, mostly waiting between batches | 3, 4 | ops |
+
+**Performance targets**, measured with `sample/client/client.rs` (the
+existing load client) against the same host class, same data, SQLite vs
+Postgres. They gate Phases 1, 3 and 5:
+
+- `execute_query` p95: no worse than SQLite + 2 ms on the primary, and no
+  worse than SQLite on a replica;
+- single-tenant write throughput: at least today's SQLite (the advisory lock
+  keeps one writer per tenant, so this checks for overhead, not parallelism);
+- 200 concurrent tenants mixing reads and writes: no pool waits above 50 ms at
+  p99 with the default pool sizes;
+- a moved tenant's p95 per RPC, from the metrics in §9, compared with its own
+  week before the move. A regression over 25% pauses the rollout.
 
 ### Phase 0: engine seam (proxydb only, no behaviour change)
 - [ ] Split `lib.rs` into `server/`, `engine/sqlite.rs` and `registry.rs` (a stub with SQLite only), as in §3
 - [ ] Rewrite proxydb's stale `CLAUDE.md`. It still says "single file, no lib, port 8000, no TLS"; the code has a lib, mTLS and port 8443
 - [ ] `cargo test` green; works-core `--features test-support --test proxydb_backend` green against the new rev
+
+**Done when** the SQLite engine sits behind `Engine`, and every existing test passes unchanged against the new rev.
 
 ### Phase 1: Postgres engine, primary only
 - [ ] `engine/postgres.rs` with deadpool and rustls, `search_path` per checkout, the bind coercion, and the `(schema, sql)` statement cache
@@ -909,7 +1022,14 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
   - coercion in both directions;
   - an idle transaction swept, after which the lock is released;
   - two concurrent `begin_transaction` calls on one tenant serialize, and on two tenants they do not;
-  - an unknown tenant is refused when auto-provision is off.
+  - an unknown tenant is refused when auto-provision is off;
+  - collation: `ORDER BY` over `['b','B','a','_x']` matches SQLite byte for byte;
+  - time zone: `date('now')` and `proxydb_now_text()` are UTC whatever the server's zone;
+  - the `42P18` cast fallback;
+  - `OR REPLACE` resets omitted columns to their defaults;
+  - two tenants whose ids would collide under a hash still do not share a lock.
+
+**Done when** every RPC works against Postgres for a hand-written schema, the isolation and lock tests pass, and the Phase 1 performance targets hold on the primary.
 
 ### Phase 2: works-core speaks Postgres
 - [ ] `Dialect` on `DbConnection`, plus `src/db/dialect.rs` helpers (`to_int`, `round_to_scale`)
@@ -924,6 +1044,11 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 - [ ] `test_db_pg()` behind a `pg-tests` feature. Migrate once into a template database, then `CREATE DATABASE … TEMPLATE` per test, or `CREATE SCHEMA` from a dump. Connect through an in-process `ProxyServer`, as `tests/proxydb_backend.rs` already does
 - [ ] **Run the full works-core suite (2,208 tests) on Postgres.** That is the acceptance bar. Work module by module, and watch the `proxydb_translate_total` counts fall
 - [ ] works-desktop and the Turso suite stay green throughout. That is the other half of the acceptance bar
+- [ ] The `BOOLEAN` → `smallint CHECK` and `TIMESTAMP`/`DATE` → `text` mappings, plus the `proxydb_fn` schema, in the baseline
+- [ ] The 36 `GROUP BY` sites and any text = integer comparisons fixed in the portable form
+- [ ] `ProxyValue::Decimal`/`DbValue::Decimal` handled in **all six providers** (Context) and in works-desktop's `DbValue` match. Each crate's own suite is green
+
+**Done when** works-core's 2,208 tests pass on both engines from the same commit, the translator's AST counters read zero on that run, and all six providers and works-desktop build against the new value type.
 
 ### Phase 3: read/write split
 - [ ] Read pools, replica health polling, the LSN fence, the non-`SELECT` guard, and the retry on `25006`
@@ -933,6 +1058,8 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
   - a replica past the lag limit is out of rotation;
   - with the replica down, reads fall back to the primary.
 - [ ] works-server `cargo test --workspace` against a stack that has a replica
+
+**Done when** the four replica tests pass and the Phase 3 performance targets hold, with read p95 on a replica no worse than SQLite.
 
 ### Phase 4: provisioning and migration tooling
 - [ ] works-server calls `provision_tenant` during registration, then `PROXYDB_PG_AUTO_PROVISION=false`
@@ -953,12 +1080,18 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 - [ ] works-web `npm run test:e2e` green with `PROXYDB_ENGINES=postgres`, plus the full-stack flows (register, onboarding, invite staff, tenant switch)
 - [ ] The Berlin88 auction phases (12, 13) on the Postgres stack. The auction close path is the busiest writer
 
+**Done when** a tenant can be moved there and back from works-admin on the compose stack, with members seeing the maintenance banner. The works-web E2E, the Berlin88 phases and works-admin's `scripts/e2e.py` must all be green on `PROXYDB_ENGINES=postgres`.
+
 ### Phase 5: rollout
+- [ ] **Gate:** all six consumers are on a proxydb rev that has `Decimal`, each green against a Postgres `works-main-db` copy on staging
 - [ ] New tenants on Postgres; existing tenants stay on SQLite
-- [ ] Move `works-main-db` and internal tenants first, then the rest in batches, with `proxydb-migrate` verification on each
+- [ ] Move internal and test tenants first, from works-admin, then customer tenants in batches, smallest first, with verification on each and a week of the per-tenant performance comparison between batches
+- [ ] **`works-main-db` last**, in an announced platform window, by an engineer with `proxydb-migrate` (§8b)
 - [ ] Turn replicas on once the primary is stable (`PROXYDB_PG_READ_ROUTING=fenced`)
 - [ ] When no SQLite tenant is left on the server, set `PROXYDB_ENGINES=postgres`. The SQLite engine code stays, because works-core's own tests use it through `proxydb_backend`
 - [ ] Backups: WAL archiving (pgBackRest or the managed provider's), a restore drill for one schema, and a PITR drill for the cluster
+
+**Done when** no server-side tenant is on SQLite, `PROXYDB_ENGINES=postgres`, both restore drills have been run, and the SQLite `.db.migrated` files are past their retention window.
 
 ---
 
@@ -966,7 +1099,9 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 
 | Risk | Mitigation |
 |---|---|
-| Behaviour differs in ways the suite does not cover: text vs integer comparison, `LIKE` case, integer division (`5/2` is `2` in both, but `5/2.0` …), NULL ordering (SQLite sorts NULL first in ASC, Postgres last) | Run the full suite on Postgres (Phase 2) and the E2E (Phase 4). Search for `ORDER BY` on nullable columns and add `NULLS FIRST` through a dialect helper |
+| Behaviour differs in ways the suite does not cover: text vs integer comparison, `LIKE` case, NULL ordering (SQLite sorts NULL first in ASC, Postgres last), collation, time zone | The settings in §5 (`C` collation, `UTC`) remove two of these by construction. Run the full suite on Postgres (Phase 2) and the E2E (Phase 4). `ORDER BY` on nullable columns gets `NULLS FIRST` through a dialect helper, found by grepping the 406 `ORDER BY` sites against nullable columns from the baseline |
+| A query that SQLite accepts is refused (`42803` bare column in `GROUP BY`, `42883` text = integer, `42P18` untyped parameter) | The first two are fixed in works-core by hand while the suite runs on Postgres. The third is handled by the cast fallback in §5, with a counter |
+| One of the six proxydb consumers misses the `Decimal` mapping and breaks on its first `SUM` from a Postgres tenant | Phase 5's first gate checks every consumer's pinned rev and runs each crate's own suite against a Postgres `works-main-db` |
 | Integer casts round on Postgres and truncate on SQLite, so a floor such as kits buildable gets rounded up | `to_int()` / the translator rule (§6a), plus a cross-engine test with 2.7 units on hand |
 | A value exceeds the declared `numeric(p,s)`, which SQLite accepted silently | `proxydb-migrate` checks before copying and refuses the tenant, listing the rows. Bump the precision with a pg migration first |
 | Any service certificate could start a migration | Admin RPCs check the caller's certificate identity against `PROXYDB_ADMIN_CLIENTS`, which is empty by default. works-admin's certificate cannot read tenant data |
@@ -975,7 +1110,8 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
 | Maintenance set only in the app layer lets a background writer through | It is enforced in proxydb, below works-server, works-consumer and works-auction alike |
 | proxydb dies mid-migration | The job fails at boot. The target is dropped and the tenant is back on its source. It never resumes |
 | An old client receives `ProxyValue::Decimal` | The variant is appended last, and the providers ship (Phase 2) before any tenant moves (Phase 5) |
-| Money differs between engines | It cannot: money is `INTEGER` minor units on SQLite and `bigint` on Postgres, and the arithmetic is `i64` in Rust. Only non-money quantities are doubles. The hash chain is still verified after each tenant moves |
+| Money differs between engines | It cannot: money is `INTEGER` minor units on SQLite and `bigint` on Postgres, and the arithmetic is `i64` in Rust. Non-money quantities are `numeric` on Postgres (§6a). The hash chain is still verified after each tenant moves |
+| Moving `works-main-db` takes the whole platform down for its window | It is moved last, in an announced platform window, by an engineer (§8b) |
 | The advisory lock becomes a bottleneck for a busy tenant | It is the same ceiling as today's SQLite writer, so it is no regression. `proxydb_tenant_lock_wait_seconds` shows where to relax it |
 | Catalog bloat with thousands of schemas | Shard tenants across clusters through the registry. Watch `pg_class` size and `pg_dump` time |
 | Translator rules hide bugs | An unknown `strftime` format or date modifier is an error, never a guess. The rules are deleted once their counters read zero |
@@ -1006,3 +1142,33 @@ Each phase ships on its own. SQLite stays the default until Phase 5.
    column. Still open: whether the 4-decimal `rate DECIMAL(5,4)` and
    `numeric(9,6)` coordinates are precise enough, and checking prod for values
    that already exceed their declared precision before Phase 5.
+
+---
+
+## 12. Review (2026-11-03)
+
+Scored against a target of 9, by re-reading the plan and checking its claims
+against the code.
+
+| Dimension | Before | After | What changed |
+|---|---|---|---|
+| Grounding in the code | 8 | 9 | All six proxydb consumers named (three were missing). Column counts measured: 82 `BOOLEAN`, 466 `TIMESTAMP`, 25 `DATE`, 36 `GROUP BY`, 362 `SUM`, 406 `ORDER BY` |
+| Internal consistency | 5 | 9 | The made-up "few hundred MB" removed; the risk row that called quantities doubles fixed; the missing-registry-row rule given one meaning per phase; `works-main-db` moved last in a platform window instead of first |
+| Technical completeness | 6.5 | 9 | Decided: booleans, timestamps and dates, collation, time zone, `SUM` returning numeric, bare `GROUP BY` columns, untyped parameters, `OR REPLACE` semantics, where the registry lives across clusters, a collision-free tenant lock, and pipelining the lock on autocommit writes |
+| Isolation and security | 8.5 | 9 | Unchanged design. Function schema instead of `public` on `search_path` |
+| Read/write split | 8.5 | 8.5 | Unchanged. Scaled-out proxydb is deferred on purpose (§4) |
+| Operability (works-admin, maintenance, migration) | 8.5 | 9 | `works-main-db` treated as a platform window; a rollout gate on all six consumers |
+| Testability and acceptance | 7 | 9 | A size and a "Done when" per phase; performance targets with the existing load client; new tests for collation, time zone, cast fallback, `OR REPLACE` and lock collisions |
+| **Overall** | **7.0** | **9.0** | |
+
+**What still keeps it below 9.5:**
+
+- **Hosting is undecided**, so the backup and failover runbook is still a
+  sketch.
+- **Production tenant sizes are unmeasured**, so whether the copy-then-catch-up
+  mode (open question 2) is needed is unknown.
+- **Performance targets are set, not yet measured.** Phase 1 confirms or
+  revises them.
+- **The 4–6 weeks for Phase 2 is the least certain number in the plan.** It
+  depends on how many of the 2,208 tests fail for dialect reasons, which only
+  running the suite will tell.
