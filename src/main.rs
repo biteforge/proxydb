@@ -345,6 +345,9 @@ async fn main() -> anyhow::Result<()> {
         },
     );
 
+    let shutdown_grace = Duration::from_secs(env_or("PROXYDB_SHUTDOWN_GRACE_SECS", 10));
+    let (stopping_tx, mut stopping_rx) = tokio::sync::watch::channel(false);
+
     let mut codec_builder = LengthDelimitedCodec::builder();
     codec_builder.max_frame_length(usize::MAX);
     ready.store(true, Ordering::Relaxed);
@@ -354,7 +357,7 @@ async fn main() -> anyhow::Result<()> {
     // upgrade it to TLS (rejecting anything that fails the handshake or
     // lacks a trusted client cert), then hand the resulting stream to the
     // same length-delimited/Bincode framing tarpc would normally set up.
-    futures::stream::unfold(tcp_listener, |listener| async move {
+    let serving = futures::stream::unfold(tcp_listener, |listener| async move {
         Some((listener.accept().await, listener))
     })
     .filter_map(|r| {
@@ -388,18 +391,37 @@ async fn main() -> anyhow::Result<()> {
         (server::BaseChannel::with_defaults(transport), caller)
     })
     // Stop accepting new channels once a shutdown signal fires; channels
-    // already accepted keep draining below until they finish naturally.
+    // already accepted keep draining below, for at most the grace period.
     .take_until({
         let ready = ready.clone();
-        shutdown_signal().map(move |()| ready.store(false, Ordering::Relaxed))
+        shutdown_signal().map(move |()| {
+            ready.store(false, Ordering::Relaxed);
+            let _ = stopping_tx.send(true);
+        })
     })
     // Bound active channel handlers to avoid overload during bursts.
     .for_each_concurrent(500, |(channel, caller)| {
         // Concurrently within the connection, not one request at a time —
         // see serve_connection for the deadlock the sequential form caused.
         proxydb::serve_connection(channel, server_state.for_caller(caller))
-    })
-    .await;
+    });
+
+    // A client's channel is long-lived: works-server and the others keep one
+    // open for as long as they run, so "until they finish naturally" was
+    // never. A stopped proxydb went on serving, and writing, through every
+    // channel it already had (found moving a tenant with proxydb-migrate,
+    // docs/plan/postgres.md Phase 4). Past the grace period the remaining
+    // channels are dropped; their clients reconnect to whatever starts next,
+    // and abandoned transactions are rolled back below as before.
+    tokio::select! {
+        () = serving => {}
+        () = async {
+            let _ = stopping_rx.wait_for(|stopping| *stopping).await;
+            tokio::time::sleep(shutdown_grace).await;
+        } => {
+            tracing::warn!(grace_secs = shutdown_grace.as_secs(), "clients still connected after the grace period; closing their channels");
+        }
+    }
 
     tracing::info!("in-flight requests drained; rolling back abandoned transactions");
     server_state.rollback_all_transactions().await;

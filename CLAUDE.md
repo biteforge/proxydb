@@ -78,6 +78,7 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_TX_TIMEOUT_SECS` | 30 | an interactive transaction idle this long is rolled back |
 | `PROXYDB_METRICS_ADDR` | `0.0.0.0:9090` | Prometheus `/metrics` and health |
 | `PROXYDB_ENGINES` | `sqlite` | `sqlite`, `postgres`, or both; the Postgres variables are in `docs/plan/postgres.md` §3 |
+| `PROXYDB_SHUTDOWN_GRACE_SECS` | 10 | after SIGTERM, how long connected clients may keep using their channels before they are closed |
 
 The listen port is hardcoded to **8443**.
 
@@ -95,4 +96,15 @@ The listen port is hardcoded to **8443**.
   commits or rolls back explicitly.
 - **Never write a tenant's `.db` file while the server is running** — a
   concurrent writer outside libsql corrupts it. Stop the server first.
+- **"Stopped" means the process has exited, not that 8443 is closed.** On
+  SIGTERM the listener closes at once, but channels clients already hold are
+  served for up to `PROXYDB_SHUTDOWN_GRACE_SECS`. Before that bound existed
+  they were served for as long as the client lived, so a "stopped" proxydb
+  kept writing. Wait for the pid (`proxydb-migrate --proxydb-is-stopped`
+  depends on it).
+- **Clients do not reconnect.** works-server, works-consumer, works-auction,
+  works-admin and works-payment each hold one tarpc channel from boot; once a
+  proxydb restart closes it, every call fails with "the connection to the
+  server was already shutdown" until the client itself restarts. Restart
+  them after proxydb (`docs/plan/postgres.md`, Phase 5 has the open item).
 - Container builds use `--locked`: keep `Cargo.lock` in step with `Cargo.toml`.

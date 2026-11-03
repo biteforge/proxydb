@@ -388,13 +388,25 @@ impl ProxyServer {
     // caller's tracing span (added via #[tracing::instrument] on the trait
     // methods below, so tenant_id/statement_count are already attached).
     fn finish_request<T>(method: &'static str, result: Result<T, String>, elapsed: Duration) -> Result<T, String> {
-        let outcome = if result.is_ok() { "success" } else { "error" };
+        // A refusal for a maintenance window is the window working, not a
+        // failure: works-consumer alone asks every tenant once a second whether
+        // a lot is due, so a closed tenant would otherwise log a warning a
+        // second. Counted under its own outcome, logged at debug.
+        let refused = matches!(&result, Err(e) if e.starts_with(ERR_TENANT_MAINTENANCE));
+        let outcome = match &result {
+            Ok(_) => "success",
+            Err(_) if refused => "maintenance",
+            Err(_) => "error",
+        };
         metrics::counter!("proxydb_requests_total", "method" => method, "outcome" => outcome).increment(1);
         metrics::histogram!("proxydb_request_duration_seconds", "method" => method).record(elapsed.as_secs_f64());
 
         match &result {
             Ok(_) => {
                 tracing::info!(elapsed_ms = elapsed.as_millis() as u64, "request completed")
+            }
+            Err(e) if refused => {
+                tracing::debug!(error = %e, "refused for maintenance")
             }
             Err(e) => {
                 tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, error = %e, "request failed")

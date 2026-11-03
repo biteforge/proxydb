@@ -9,7 +9,10 @@
 //!
 //! **Only with proxydb-server stopped.** A running server caches the registry
 //! and holds the tenant's SQLite file open; moved underneath it, it would keep
-//! writing to the renamed file. --proxydb-is-stopped is that acknowledgement.
+//! writing to the renamed file. --proxydb-is-stopped is that acknowledgement:
+//! the *process* has exited, which after SIGTERM takes up to
+//! PROXYDB_SHUTDOWN_GRACE_SECS while clients are still connected; a closed
+//! port alone does not mean it.
 
 use anyhow::{bail, Context};
 use proxydb::{PgSettings, ProxyServer, ReadRouting, TargetSchema, UnknownTenant};
