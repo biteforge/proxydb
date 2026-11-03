@@ -102,9 +102,15 @@ The listen port is hardcoded to **8443**.
   they were served for as long as the client lived, so a "stopped" proxydb
   kept writing. Wait for the pid (`proxydb-migrate --proxydb-is-stopped`
   depends on it).
-- **Clients do not reconnect.** works-server, works-consumer, works-auction,
-  works-admin and works-payment each hold one tarpc channel from boot; once a
-  proxydb restart closes it, every call fails with "the connection to the
-  server was already shutdown" until the client itself restarts. Restart
-  them after proxydb (`docs/plan/postgres.md`, Phase 5 has the open item).
+- **A long-running client uses `client::Connection`, not `connect_mtls`.** A
+  tarpc client is bound to one channel, and a restart closes every channel:
+  a service holding a `connect_mtls` client fails every call ("the connection
+  to the server was already shutdown") until it is restarted itself.
+  `Connection` runs the channel, notices it end, redials with backoff, and
+  makes calls wait up to 15 s for the new one. `ProxyClient::on(&conn, t)`
+  sends a read caught by the closing channel once more; it never re-sends
+  `execute`, `execute_script` or `begin`, because tarpc reports a request
+  lost in flight as the same `Shutdown` as one never sent, and the server may
+  have run it. Raw RPCs: `conn.client().await?.tenant_info(...)`.
+  `tests/reconnect.rs`.
 - Container builds use `--locked`: keep `Cargo.lock` in step with `Cargo.toml`.

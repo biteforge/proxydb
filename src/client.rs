@@ -73,6 +73,7 @@ fn rows_from_result_set(result: ResultSet) -> Vec<Row> {
 // self-contained reference that doesn't depend on this crate at all).
 
 /// Cert/key material for an mTLS connection to a proxydb-server.
+#[derive(Clone)]
 pub struct TlsConfig {
     pub client_cert_path: String,
     pub client_key_path: String,
@@ -110,10 +111,27 @@ fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
 
 /// Opens an mTLS tarpc connection to a proxydb-server and returns a raw
 /// `DatabaseProxyClient`, ready to wrap in `ProxyClient::new(...)`.
+///
+/// The client does not survive a proxydb restart: once the server closes the
+/// channel, every call fails with `RpcError::Shutdown` for good. A
+/// long-running service wants [`Connection`], which redials.
 pub async fn connect_mtls(
     server_addr: (std::net::IpAddr, u16),
     config: &TlsConfig,
 ) -> anyhow::Result<DatabaseProxyClient> {
+    let (client, dispatch) = dial_mtls(server_addr, config).await?;
+    tokio::spawn(dispatch);
+    Ok(client)
+}
+
+type Dispatch = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// One mTLS channel: the client, and the future that runs it. The future ends
+/// when the channel does, which is how [`Connection`] knows to redial.
+async fn dial_mtls(
+    server_addr: (std::net::IpAddr, u16),
+    config: &TlsConfig,
+) -> anyhow::Result<(DatabaseProxyClient, Dispatch)> {
     let mut root_store = rustls::RootCertStore::empty();
     for root in load_certs(&config.server_ca_path)? {
         root_store
@@ -140,7 +158,111 @@ pub async fn connect_mtls(
     codec_builder.max_frame_length(usize::MAX);
     let transport = serde_transport::new(codec_builder.new_framed(tls_stream), Bincode::default());
 
-    Ok(DatabaseProxyClient::new(client::Config::default(), transport).spawn())
+    let new = DatabaseProxyClient::new(client::Config::default(), transport);
+    let dispatch = new.dispatch;
+    Ok((new.client, Box::pin(async move {
+        if let Err(e) = dispatch.await {
+            tracing::warn!(error = %e, "proxydb channel ended with an error");
+        }
+    })))
+}
+
+// ---------------------------------------------------------
+// A connection that survives a proxydb restart
+// ---------------------------------------------------------
+
+/// How long a call waits for a redial before giving up. Longer than proxydb's
+/// usual restart, shorter than a request's patience.
+const REDIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+type Dialer = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<(DatabaseProxyClient, Dispatch)>> + Send>> + Send + Sync>;
+
+/// One proxydb channel shared by a whole service, redialled whenever it ends.
+///
+/// A tarpc client is bound to one channel, and a proxydb restart closes every
+/// channel: a service that kept the client from boot failed every call from
+/// then on ("the connection to the server was already shutdown") until it was
+/// restarted itself (biteforge/proxydb docs/plan/postgres.md, Phase 4).
+///
+/// This handle runs the channel itself, so it learns the moment the channel
+/// ends, not at the next failed call. It then redials in the background, with
+/// backoff, and calls made meanwhile wait for the new channel (up to 15 s)
+/// instead of failing. What it cannot make safe is a call already in flight
+/// when the channel died: tarpc reports that as `Shutdown` too, and the server
+/// may have run it. [`ProxyClient`] retries those only for reads.
+#[derive(Clone)]
+pub struct Connection {
+    current: tokio::sync::watch::Receiver<Option<DatabaseProxyClient>>,
+}
+
+impl Connection {
+    /// Dials proxydb once, failing as `connect_mtls` does if it is not there:
+    /// a service should not boot without its database. Later losses redial.
+    pub async fn connect(server_addr: (std::net::IpAddr, u16), config: &TlsConfig) -> anyhow::Result<Self> {
+        let config = config.clone();
+        Self::with_dialer(Arc::new(move || {
+            let config = config.clone();
+            Box::pin(async move { dial_mtls(server_addr, &config).await })
+        }))
+        .await
+    }
+
+    /// The same over any way of opening a channel; tests use an in-memory one.
+    #[doc(hidden)]
+    pub async fn with_dialer(dial: Dialer) -> anyhow::Result<Self> {
+        let (client, dispatch) = dial().await?;
+        let (tx, rx) = tokio::sync::watch::channel(Some(client));
+        tokio::spawn(supervise(dial, dispatch, tx));
+        Ok(Connection { current: rx })
+    }
+
+    /// The live client, waiting for a redial in progress.
+    pub async fn client(&self) -> anyhow::Result<DatabaseProxyClient> {
+        let mut rx = self.current.clone();
+        let wait = rx.wait_for(|c| c.is_some());
+        match tokio::time::timeout(REDIAL_WAIT, wait).await {
+            Ok(Ok(c)) => Ok(c.clone().expect("waited for Some")),
+            Ok(Err(_)) => anyhow::bail!("proxydb connection closed"),
+            Err(_) => anyhow::bail!("proxydb is unreachable: no connection after {}s", REDIAL_WAIT.as_secs()),
+        }
+    }
+}
+
+// Runs the channel; when it ends, takes the client away and dials until a new
+// one answers. Stops once every `Connection` handle has been dropped.
+async fn supervise(dial: Dialer, mut dispatch: Dispatch, tx: tokio::sync::watch::Sender<Option<DatabaseProxyClient>>) {
+    loop {
+        dispatch.await;
+        if tx.is_closed() {
+            return;
+        }
+        tx.send_replace(None);
+        tracing::warn!("proxydb channel closed; redialling");
+        let mut backoff = std::time::Duration::from_millis(250);
+        dispatch = loop {
+            match dial().await {
+                Ok((client, d)) => {
+                    tracing::info!("proxydb channel reopened");
+                    tx.send_replace(Some(client));
+                    break d;
+                }
+                Err(e) => {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    tracing::warn!(error = %e, retry_in_ms = backoff.as_millis() as u64, "proxydb redial failed");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
+                }
+            }
+        };
+    }
+}
+
+/// Whether a failed call might be retried safely as far as the transport is
+/// concerned: the channel ended. Only reads are actually retried.
+fn channel_lost(e: &tarpc::client::RpcError) -> bool {
+    matches!(e, tarpc::client::RpcError::Shutdown | tarpc::client::RpcError::Channel(_) | tarpc::client::RpcError::Send(_))
 }
 
 /// Ergonomic wrapper around a raw `DatabaseProxyClient` bound to one tenant.
@@ -148,29 +270,56 @@ pub async fn connect_mtls(
 /// `begin()`.
 #[derive(Clone)]
 pub struct ProxyClient {
-    inner: DatabaseProxyClient,
+    source: Source,
     tenant_id: String,
+}
+
+#[derive(Clone)]
+enum Source {
+    Fixed(DatabaseProxyClient),
+    Redialing(Connection),
 }
 
 impl ProxyClient {
     pub fn new(inner: DatabaseProxyClient, tenant_id: impl Into<String>) -> Self {
         ProxyClient {
-            inner,
+            source: Source::Fixed(inner),
             tenant_id: tenant_id.into(),
         }
     }
 
+    /// Bound to a [`Connection`]: every call uses the live channel, and a read
+    /// caught by a closing channel is tried once more on the next.
+    pub fn on(connection: &Connection, tenant_id: impl Into<String>) -> Self {
+        ProxyClient {
+            source: Source::Redialing(connection.clone()),
+            tenant_id: tenant_id.into(),
+        }
+    }
+
+    async fn inner(&self) -> anyhow::Result<DatabaseProxyClient> {
+        match &self.source {
+            Source::Fixed(c) => Ok(c.clone()),
+            Source::Redialing(conn) => conn.client().await,
+        }
+    }
+
     /// Raw query, returning every column and row as-is.
+    ///
+    /// On a [`Connection`], a query caught by the channel closing is sent once
+    /// more on the new one: a read has no effect to duplicate. (A query that
+    /// writes is refused as a read by proxydb's Postgres engine and run as a
+    /// write there; on SQLite, works-core sends writes through `execute`.)
     pub async fn query(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<ResultSet> {
-        self.inner
-            .execute_query(
-                context::current(),
-                self.tenant_id.clone(),
-                sql.to_string(),
-                params.to_vec(),
-            )
-            .await?
-            .map_err(anyhow::Error::msg)
+        let send = |c: DatabaseProxyClient| {
+            let (t, sql, params) = (self.tenant_id.clone(), sql.to_string(), params.to_vec());
+            async move { c.execute_query(context::current(), t, sql, params).await }
+        };
+        let result = match send(self.inner().await?).await {
+            Err(e) if channel_lost(&e) && matches!(self.source, Source::Redialing(_)) => send(self.inner().await?).await,
+            other => other,
+        };
+        result?.map_err(anyhow::Error::msg)
     }
 
     /// All rows, wrapped for column-name access.
@@ -186,7 +335,9 @@ impl ProxyClient {
     /// A mutating statement (INSERT/UPDATE/DELETE), autocommit. Returns
     /// affected-row metadata instead of rows.
     pub async fn execute(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<ExecuteResult> {
-        self.inner
+        // Never retried: a write caught by the channel closing may have run.
+        self.inner()
+            .await?
             .execute(
                 context::current(),
                 self.tenant_id.clone(),
@@ -203,7 +354,8 @@ impl ProxyClient {
     /// transaction: whether the blob's statements are atomic depends on any
     /// BEGIN/COMMIT it contains itself.
     pub async fn execute_script(&self, sql: &str) -> anyhow::Result<()> {
-        self.inner
+        self.inner()
+            .await?
             .execute_script(context::current(), self.tenant_id.clone(), sql.to_string())
             .await?
             .map_err(anyhow::Error::msg)
@@ -212,13 +364,16 @@ impl ProxyClient {
     /// Opens an interactive transaction on this tenant. See `Transaction`'s
     /// docs for the locking tradeoff this implies.
     pub async fn begin(&self) -> anyhow::Result<Transaction> {
-        let tx_id = self
-            .inner
+        // Not retried either: a begin that reached the server holds the
+        // tenant's lock until proxydb rolls it back. The transaction stays on
+        // the channel it began on; if that channel ends, so does it.
+        let inner = self.inner().await?;
+        let tx_id = inner
             .begin_transaction(context::current(), self.tenant_id.clone())
             .await?
             .map_err(anyhow::Error::msg)?;
         Ok(Transaction {
-            inner: self.inner.clone(),
+            inner,
             tx_id,
             finished: false,
         })
