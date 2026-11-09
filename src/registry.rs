@@ -130,6 +130,34 @@ CREATE OR REPLACE FUNCTION proxydb_fn.proxydb_now_text() RETURNS text
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 ";
 
+/// pgvector in `proxydb_fn`, where every tenant's `search_path` already
+/// reaches (works-core docs/plan/native-agents.md §8.2, V7): tenants use the
+/// `vector` type and build HNSW indexes in their own schema, and none of them
+/// can create an extension. Conditional, so a Postgres without pgvector still
+/// boots; a login role that may not create it leaves it to an operator, who
+/// creates it once per database. Whether boot then *requires* it is
+/// [`PGVECTOR_REQUIRED_ENV`].
+pub(crate) const PGVECTOR_SQL: &str = "
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN
+    BEGIN
+      CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA proxydb_fn;
+    EXCEPTION WHEN insufficient_privilege THEN
+      RAISE NOTICE 'pgvector is available but this role may not create it; an operator must';
+    END;
+  END IF;
+END $$;
+";
+
+/// Set to `1`/`true` and the Postgres engine refuses to boot without pgvector
+/// installed. Off by default until every environment's Postgres image carries
+/// it; switched on before works-core's migration 0161 (knowledge, search
+/// columns) ships, which cannot run without it.
+pub const PGVECTOR_REQUIRED_ENV: &str = "PROXYDB_REQUIRE_PGVECTOR";
+
+/// The installed pgvector version, if any.
+pub(crate) const PGVECTOR_VERSION_SQL: &str = "SELECT extversion FROM pg_extension WHERE extname = 'vector'";
+
 /// SQLite's scalar functions on Postgres, in `proxydb_fn` (§5). Created with
 /// the registry at boot, after BOOTSTRAP_SQL.
 pub(crate) const SQLITE_COMPAT_SQL: &str = include_str!("sql/sqlite_compat.sql");

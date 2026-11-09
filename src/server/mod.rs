@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::engine::postgres::{primary_pool, PgSettings, PostgresEngine};
 use crate::engine::sqlite::SqliteEngine;
 use crate::engine::{Engine, EngineTx};
-use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL, SQLITE_COMPAT_SQL};
+use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL, PGVECTOR_REQUIRED_ENV, PGVECTOR_SQL, PGVECTOR_VERSION_SQL, SQLITE_COMPAT_SQL};
 use crate::util::now_millis;
 use crate::engine::translate::reads_only;
 use crate::{
@@ -214,6 +214,19 @@ impl ProxyServer {
         settings: PgSettings,
         unknown: UnknownTenant,
     ) -> Result<Self, String> {
+        let required = std::env::var(PGVECTOR_REQUIRED_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self::with_postgres_requiring(data_dir, settings, unknown, required).await
+    }
+
+    /// [`Self::with_postgres`], saying explicitly whether boot requires
+    /// pgvector (works-core native-agents.md §8.2) instead of reading
+    /// `PROXYDB_REQUIRE_PGVECTOR`.
+    pub async fn with_postgres_requiring(
+        data_dir: impl Into<PathBuf>,
+        settings: PgSettings,
+        unknown: UnknownTenant,
+        require_pgvector: bool,
+    ) -> Result<Self, String> {
         let data_dir = data_dir.into();
         let pool = primary_pool(&settings)?;
         let client = pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}postgres primary: {e}"))?;
@@ -225,6 +238,22 @@ impl ProxyServer {
             .batch_execute(SQLITE_COMPAT_SQL)
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}creating the SQLite functions: {e}"))?;
+        client.batch_execute(PGVECTOR_SQL).await.map_err(|e| format!("{ERR_DB_CONNECT}checking pgvector: {e}"))?;
+        let pgvector: Option<String> = client
+            .query_opt(PGVECTOR_VERSION_SQL, &[])
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}checking pgvector: {e}"))?
+            .map(|r| r.get(0));
+        match (&pgvector, require_pgvector) {
+            (Some(v), _) => tracing::info!(version = %v, "pgvector installed"),
+            (None, true) => {
+                return Err(format!(
+                    "{ERR_DB_CONNECT}the Postgres primary has no pgvector, and {PGVECTOR_REQUIRED_ENV} is set: \
+                     use an image that carries it (pgvector/pgvector:pg17) or have an operator CREATE EXTENSION vector WITH SCHEMA proxydb_fn"
+                ))
+            }
+            (None, false) => tracing::warn!("no pgvector on the Postgres primary; tenants that need the vector type will fail their migration"),
+        }
         drop(client);
         let server = ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),

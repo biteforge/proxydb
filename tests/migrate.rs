@@ -312,3 +312,137 @@ async fn a_works_core_tenant_moves_with_every_row_verified() {
         .unwrap_err();
     assert!(err.contains("ledger: posted entries are immutable"), "{err}");
 }
+
+// ---- derived tables and Postgres-only columns (works-core
+// docs/plan/native-agents.md §8.3, V10) ----
+
+const SEARCH_SQLITE: &str = "
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO schema_migrations VALUES (9, 'nine');
+CREATE TABLE knw_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, body_md TEXT NOT NULL);
+CREATE TABLE knw_note_chunks (id TEXT PRIMARY KEY, note_id TEXT NOT NULL, embedding BLOB);
+CREATE TABLE sensor_data (id INTEGER PRIMARY KEY, reading INTEGER);
+CREATE VIRTUAL TABLE dx_note_fts USING fts5(title, body);
+CREATE TABLE dx_chunk_vec (id INTEGER PRIMARY KEY, emb F32_BLOB(3));
+CREATE INDEX dx_chunk_vec_idx ON dx_chunk_vec (libsql_vector_idx(emb, 'metric=cosine'));
+INSERT INTO knw_notes VALUES ('n1', 'Collections policy', 'Remind seven days after the due date.');
+INSERT INTO knw_notes VALUES ('n2', 'Opening hours', 'Seven in the morning.');
+INSERT INTO knw_note_chunks VALUES ('c1', 'n1', x'0000803f0000000000000000');
+INSERT INTO sensor_data (reading) VALUES (41), (42);
+INSERT INTO dx_note_fts (title, body) SELECT title, body_md FROM knw_notes;
+INSERT INTO dx_chunk_vec (id, emb) VALUES (1, vector32('[1,0,0]'));
+";
+
+/// The Postgres twin: a generated tsvector, a nullable vector column filled
+/// later by its owner, and (when `strict`) a NOT NULL column with no default
+/// that the SQLite file cannot fill.
+fn search_target(strict: bool) -> TargetSchema {
+    TargetSchema {
+        version: 9,
+        tables: format!(
+            "
+CREATE TABLE schema_migrations (version bigint PRIMARY KEY, name text);
+CREATE TABLE knw_notes (id text PRIMARY KEY, title text NOT NULL, body_md text NOT NULL,
+  search_tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', title || ' ' || body_md)) STORED{});
+CREATE TABLE knw_note_chunks (id text PRIMARY KEY, note_id text NOT NULL, embedding bytea, embedding_dims bigint);
+CREATE TABLE sensor_data (id bigint PRIMARY KEY, reading bigint);
+",
+            if strict { ", owner_required text NOT NULL" } else { "" }
+        ),
+        views: String::new(),
+        triggers: String::new(),
+    }
+}
+
+impl Harness {
+    async fn search_tenant(&self) -> String {
+        let t = format!("sx_{}", uuid::Uuid::new_v4().simple());
+        self.service.execute_script(ctx(), t.clone(), SEARCH_SQLITE.into()).await.unwrap().unwrap();
+        self.service.provision_tenant(ctx(), t.clone()).await.unwrap().unwrap();
+        t
+    }
+
+    async fn move_it(&self, t: &str, target: TargetSchema) -> proxydb::EngineJob {
+        let pf = self.admin.engine_preflight(ctx(), t.into(), "postgres".into(), target.clone()).await.unwrap().unwrap();
+        assert!(pf.report.blockers.is_empty(), "{:?}", pf.report.blockers);
+        let job = self.admin.engine_migrate(ctx(), t.into(), "postgres".into(), target, pf.preflight_hash).await.unwrap().unwrap();
+        self.wait_for(&job).await
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_with_fts5_and_a_vector_index_moves_without_its_shadow_tables() {
+    let h = harness().await;
+    let t = h.search_tenant().await;
+    let done = h.move_it(&t, search_target(false)).await;
+    assert_eq!(done.state, "done", "{:?}", done.error);
+    // Its notes survived; the derived tables did not come across.
+    assert_eq!(
+        h.rows(&t, "SELECT title FROM knw_notes ORDER BY id").await,
+        vec![vec![ProxyValue::Text("Collections policy".into())], vec![ProxyValue::Text("Opening hours".into())]]
+    );
+    let names = pg(&db_url(&h.db))
+        .await
+        .query("SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1", &[&format!("t_{t}")])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<_, String>(0))
+        .collect::<Vec<_>>();
+    assert!(names.iter().all(|n| !n.starts_with("dx_") && !n.contains("shadow")), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_dx_table_is_not_copied() {
+    let h = harness().await;
+    let t = h.search_tenant().await;
+    // No dx_ table in the target at all: had the move tried to copy one, it
+    // would have reported it missing from the Postgres schema.
+    let pf = h.admin.engine_preflight(ctx(), t, "postgres".into(), search_target(false)).await.unwrap().unwrap();
+    assert!(pf.report.blockers.is_empty(), "{:?}", pf.report.blockers);
+    assert!(pf.report.tables.iter().all(|c| !c.table.starts_with("dx_")), "{:?}", pf.report.tables);
+}
+
+#[tokio::test]
+async fn a_real_table_ending_in_data_is_still_copied() {
+    let h = harness().await;
+    let t = h.search_tenant().await;
+    let pf = h.admin.engine_preflight(ctx(), t, "postgres".into(), search_target(false)).await.unwrap().unwrap();
+    let sensor = pf.report.tables.iter().find(|c| c.table == "sensor_data").expect("sensor_data copied");
+    assert_eq!(sensor.rows, 2);
+}
+
+#[tokio::test]
+async fn a_pg_only_nullable_column_is_left_null_and_a_generated_one_is_computed() {
+    let h = harness().await;
+    let t = h.search_tenant().await;
+    let done = h.move_it(&t, search_target(false)).await;
+    assert_eq!(done.state, "done", "{:?}", done.error);
+    assert_eq!(h.rows(&t, "SELECT embedding_dims FROM knw_note_chunks").await, vec![vec![ProxyValue::Null]]);
+    let hit = h
+        .rows(&t, "SELECT id FROM knw_notes WHERE search_tsv @@ to_tsquery('simple', 'collections')")
+        .await;
+    assert_eq!(hit, vec![vec![ProxyValue::Text("n1".into())]]);
+}
+
+#[tokio::test]
+async fn a_pg_only_not_null_column_without_a_default_blocks_the_move() {
+    let h = harness().await;
+    let t = h.search_tenant().await;
+    let pf = h.admin.engine_preflight(ctx(), t.clone(), "postgres".into(), search_target(true)).await.unwrap().unwrap();
+    assert!(pf.report.blockers.iter().any(|b| b.contains("knw_notes.owner_required")), "{:?}", pf.report.blockers);
+    assert_eq!(h.service.tenant_status(ctx(), t).await.unwrap().unwrap().backend, "sqlite");
+}
+
+#[tokio::test]
+async fn the_fingerprint_ignores_what_the_copy_skips() {
+    let h = harness().await;
+    let t = h.search_tenant().await;
+    let pf = h.admin.engine_preflight(ctx(), t.clone(), "postgres".into(), search_target(false)).await.unwrap().unwrap();
+    // Rebuilding a derived index between the preflight and the move must not
+    // make the move refuse as if the tenant's data had changed.
+    h.service.execute(ctx(), t.clone(), "INSERT INTO dx_note_fts (title, body) VALUES ('x', 'y')".into(), vec![]).await.unwrap().unwrap();
+    h.service.execute(ctx(), t.clone(), "DELETE FROM dx_note_fts WHERE title = 'x'".into(), vec![]).await.unwrap().unwrap();
+    let job = h.admin.engine_migrate(ctx(), t.clone(), "postgres".into(), search_target(false), pf.preflight_hash).await.unwrap();
+    assert!(job.is_ok(), "{job:?}");
+}

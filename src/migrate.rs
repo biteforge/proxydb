@@ -185,16 +185,13 @@ impl ProxyServer {
             .map_err(|e| pg_err(ERR_SQL, e))?;
         let result = async {
             client.batch_execute(&schema.tables).await.map_err(|e| pg_err(&format!("{ERR_SQL}creating the tables: "), e))?;
-            let tables: Vec<String> = sqlite
-                .query(&src, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", &[])
-                .await?
-                .rows
-                .into_iter()
-                .filter_map(|mut r| match r.remove(0) {
-                    ProxyValue::Text(s) => Some(s),
-                    _ => None,
-                })
-                .collect();
+            let (tables, skipped) = self.copyable_tables(&src).await?;
+            if !skipped.is_empty() {
+                // Derived indexes are rebuilt by their owner on the new
+                // engine (works-core native-agents.md §6); MoveReport crosses
+                // the wire, so they are logged rather than reported.
+                tracing::info!(tenant_id = %t.id, ?skipped, "move skips derived tables");
+            }
             let mut copies = Vec::new();
             let mut total = 0;
             for table in &tables {
@@ -244,19 +241,48 @@ impl ProxyServer {
         table: &str,
     ) -> Result<(u64, Option<String>), String> {
         let sqlite = self.sqlite_ref();
-        let cols: Vec<(String, String)> = client
+        // Every Postgres column, with what a copy needs to know about it.
+        let pg_cols: Vec<(String, String, bool, bool)> = client
             .query(
-                "SELECT column_name::text, data_type::text FROM information_schema.columns
-                 WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position",
+                "SELECT column_name::text, data_type::text, is_generated::text <> 'NEVER',
+                        is_nullable::text = 'YES' OR column_default IS NOT NULL OR is_identity::text = 'YES'
+                   FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position",
                 &[&table],
             )
             .await
             .map_err(|e| pg_err(ERR_SQL, e))?
             .iter()
-            .map(|r| (r.get(0), r.get(1)))
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
             .collect();
-        if cols.is_empty() {
+        if pg_cols.is_empty() {
             return Ok((0, Some(format!("{table} is in the SQLite file but not in the Postgres schema"))));
+        }
+        // Copy only the columns both sides have, and never a generated one
+        // (works-core native-agents.md §8.3, D4): a Postgres-only column such
+        // as a tsvector or a vector is computed there or filled by its owner.
+        // `rowid` stands in for SQLite's implicit one, which pragma does not list.
+        let sqlite_cols: Vec<String> = sqlite
+            .query(src, "SELECT name FROM pragma_table_info(?)", &[ProxyValue::Text(table.to_string())])
+            .await?
+            .rows
+            .into_iter()
+            .filter_map(|mut r| match r.remove(0) {
+                ProxyValue::Text(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        let mut cols: Vec<(String, String)> = Vec::new();
+        for (name, ty, generated, can_be_empty) in &pg_cols {
+            let on_sqlite = name == "rowid" || sqlite_cols.iter().any(|c| c == name);
+            if *generated {
+                continue;
+            }
+            if on_sqlite {
+                cols.push((name.clone(), ty.clone()));
+            } else if !can_be_empty {
+                return Ok((0, Some(format!("{table}.{name} is NOT NULL on Postgres with no default, and the SQLite file has no such column"))));
+            }
         }
         let names: Vec<&str> = cols.iter().map(|(n, _)| n.as_str()).collect();
         let types: Vec<String> = cols.iter().map(|(_, t)| t.clone()).collect();
@@ -316,6 +342,51 @@ impl ProxyServer {
         Ok((copied, mismatch))
     }
 
+    /// The tables a move copies, and the ones it leaves behind (works-core
+    /// docs/plan/native-agents.md §8.3): virtual tables and their FTS5
+    /// shadows, libsql's vector-index shadows, and `dx_*`, the derived-table
+    /// contract. Their owners rebuild them on the new engine from canonical
+    /// rows. A real table that merely ends in `_data` is still copied: shadow
+    /// names are derived from the virtual table's own name, never matched by
+    /// suffix alone.
+    pub(crate) async fn copyable_tables(&self, src: &TenantRef) -> Result<(Vec<String>, Vec<String>), String> {
+        let sqlite = self.sqlite_ref();
+        let rows = sqlite
+            .query(src, "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", &[])
+            .await?
+            .rows;
+        let all: Vec<(String, String)> = rows
+            .into_iter()
+            .filter_map(|r| match (&r[0], &r[1]) {
+                (ProxyValue::Text(n), ProxyValue::Text(sql)) => Some((n.clone(), sql.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut derived: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (name, sql) in &all {
+            if sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE") {
+                derived.insert(name.clone());
+                for suffix in ["_data", "_idx", "_content", "_docsize", "_config"] {
+                    derived.insert(format!("{name}{suffix}"));
+                }
+            }
+            if name.starts_with("dx_") {
+                derived.insert(name.clone());
+            }
+        }
+        if all.iter().any(|(n, _)| n == "libsql_vector_meta_shadow") {
+            derived.insert("libsql_vector_meta_shadow".to_string());
+            let idx = sqlite.query(src, "SELECT name FROM libsql_vector_meta_shadow", &[]).await?;
+            for r in idx.rows {
+                if let ProxyValue::Text(n) = &r[0] {
+                    derived.insert(format!("{n}_shadow"));
+                }
+            }
+        }
+        let (skipped, copied): (Vec<_>, Vec<_>) = all.into_iter().map(|(n, _)| n).partition(|n| derived.contains(n));
+        Ok((copied, skipped))
+    }
+
     /// The SQLite file's fingerprint: version, row count per table, size.
     /// Cheap, and changes with any write.
     pub(crate) async fn sqlite_fingerprint(&self, tenant_id: &str) -> Result<String, String> {
@@ -324,14 +395,10 @@ impl ProxyServer {
         let mut text = String::new();
         let version = sqlite.query(&t, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", &[]).await?;
         text.push_str(&format!("{:?};", version.rows));
-        let tables = sqlite
-            .query(&t, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", &[])
-            .await?;
-        for r in &tables.rows {
-            if let ProxyValue::Text(name) = &r[0] {
-                let n = sqlite.query(&t, &format!("SELECT count(*) FROM \"{name}\""), &[]).await?;
-                text.push_str(&format!("{name}={:?};", n.rows));
-            }
+        let (tables, _) = self.copyable_tables(&t).await?;
+        for name in &tables {
+            let n = sqlite.query(&t, &format!("SELECT count(*) FROM \"{name}\""), &[]).await?;
+            text.push_str(&format!("{name}={:?};", n.rows));
         }
         let size = std::fs::metadata(sqlite.db_path(tenant_id)).map(|m| m.len()).unwrap_or(0);
         text.push_str(&format!("size={size}"));

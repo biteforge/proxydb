@@ -63,6 +63,16 @@ PROXYDB_TEST_PG_URL=... cargo test --release --features pg-tests --test postgres
 cargo build --no-default-features --lib     # what the six consumers compile
 cargo build --release --bin proxydb-server
 
+# pgvector (works-core native-agents.md §8.2): the hand-made :5433 is stock
+# postgres:17-alpine and also holds the native stack's b88stack database, so
+# the vector test uses a throwaway pgvector one rather than a recreated :5433:
+docker run -d --name pxv-pgvector -e POSTGRES_USER=proxydb -e POSTGRES_PASSWORD=proxydb-dev \
+  -e POSTGRES_DB=proxydb -p 5499:5432 pgvector/pgvector:pg17
+PROXYDB_TEST_PG_URL=... PROXYDB_TEST_PGVECTOR_URL=postgres://proxydb:proxydb-dev@localhost:5499/proxydb \
+  cargo test --features pg-tests --test pgvector
+# A vector parameter is text cast through text: `$1::text::vector`. Bound
+# straight to `$1::vector` the driver sends text bytes as binary.
+
 # The works-core integration test against a local checkout, without editing
 # works-core's Cargo.toml:
 cd ../../worksh-io/works-core && cargo test --features test-support --test proxydb_backend \
@@ -79,6 +89,7 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_METRICS_ADDR` | `0.0.0.0:9090` | Prometheus `/metrics` and health |
 | `PROXYDB_ENGINES` | `sqlite` | `sqlite`, `postgres`, or both; the Postgres variables are in `docs/plan/postgres.md` §3 |
 | `PROXYDB_SHUTDOWN_GRACE_SECS` | 10 | after SIGTERM, how long connected clients may keep using their channels before they are closed |
+| `PROXYDB_REQUIRE_PGVECTOR` | off | `1`: the Postgres engine refuses to boot without pgvector. Boot always creates it in `proxydb_fn` when the image carries it (`pgvector/pgvector:pg17`). Switch on in every environment before works-core's migration 0161 ships (works-core `docs/plan/native-agents.md` §8.2) |
 
 The listen port is hardcoded to **8443**.
 

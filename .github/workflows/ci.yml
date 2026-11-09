@@ -22,3 +22,39 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  # The Postgres engine's suites (docs/plan/postgres.md; works-core
+  # docs/plan/native-agents.md §8, correction 19: these never ran in CI).
+  # A stock Postgres for the engine and the "refuses to boot without
+  # pgvector" test, and a pgvector one for the vector type. The streaming
+  # replica suite (tests/replica.rs) needs a hand-made standby and stays local.
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      pg:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: proxydb
+          POSTGRES_PASSWORD: proxydb-dev
+          POSTGRES_DB: proxydb
+        ports: ["5433:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+      pgvector:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: proxydb
+          POSTGRES_PASSWORD: proxydb-dev
+          POSTGRES_DB: proxydb
+        ports: ["5499:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      PROXYDB_TEST_PG_URL: postgres://proxydb:proxydb-dev@localhost:5433/proxydb
+      PROXYDB_TEST_PGVECTOR_URL: postgres://proxydb:proxydb-dev@localhost:5499/proxydb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test on Postgres
+        run: >
+          cargo test --locked --features pg-tests --no-fail-fast
+          --test postgres --test migrate --test pgvector --test maintenance

@@ -345,7 +345,7 @@ pub fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
 #[cfg(feature = "server")]
 pub use engine::postgres::{PgSettings, ReadRouting};
 #[cfg(feature = "server")]
-pub use registry::UnknownTenant;
+pub use registry::{UnknownTenant, PGVECTOR_REQUIRED_ENV};
 #[cfg(feature = "server")]
 pub use server::{caller_identity, serve_connection, AccessPolicy, ProxyServer};
 
