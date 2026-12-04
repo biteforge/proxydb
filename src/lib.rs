@@ -348,6 +348,7 @@ pub use engine::postgres::{PgSettings, ReadRouting};
 pub use registry::{UnknownTenant, PGVECTOR_REQUIRED_ENV};
 #[cfg(feature = "server")]
 pub use server::{caller_identity, serve_connection, AccessPolicy, ProxyServer};
+pub use server::limits::WriteLimits;
 
 #[cfg(test)]
 mod tests {

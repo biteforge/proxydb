@@ -86,6 +86,35 @@ This creates:
 - `certs/client.key` - Client private key
 - `certs/client.csr` - Client CSR (can be deleted after signing)
 
+## 3a. A client certificate with an identity
+
+A client certificate whose first URI SAN names the caller lets proxydb tell
+callers apart: `PROXYDB_ADMIN_CLIENTS` lists the ones that may use the admin
+methods, and `PROXYDB_LIMITED_CLIENTS` the ones that may write only some
+tables (works-storefront docs/plan/web-builder-to-nine.md N7.1):
+
+```bash
+openssl req -newkey rsa:2048 -nodes -keyout certs/storefront-client.key \
+  -out certs/storefront-client.csr -subj "/CN=works-storefront"
+openssl x509 -req -in certs/storefront-client.csr -CA certs/ca.crt -CAkey certs/ca.key \
+  -CAcreateserial -out certs/storefront-client.crt -days 365 \
+  -extfile <(printf 'subjectAltName=URI:spiffe://worksh.io/works-storefront\nextendedKeyUsage=clientAuth')
+```
+
+```bash
+# The caller may write these tables and no others; a trailing * is a prefix.
+# Several callers: separate with `;`. Reads are never limited. A limited
+# caller is also refused DDL/PRAGMA/ATTACH, execute_script and
+# provision_tenant. A malformed value stops the server.
+PROXYDB_LIMITED_CLIENTS="spiffe://worksh.io/works-storefront=txn_orders,txn_order_items,bld_poll_*"
+# report: log "limited client: would refuse" and let it through, to check a
+# new list against real traffic. Anything else (or unset) enforces.
+PROXYDB_LIMITS_MODE=report
+```
+
+works-server's `deployment/issue-storefront-proxydb-cert.sh` issues the
+storefront's, and its compose file carries the storefront's list.
+
 ## Final Certificate Structure
 
 After following these steps, you should have:

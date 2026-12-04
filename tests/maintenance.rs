@@ -75,7 +75,7 @@ async fn harness_with(unknown: UnknownTenant, existing: &[&str]) -> Harness {
         read_routing: ReadRouting::Fenced,
         replica_read_timeout_ms: 2000,
     };
-    let policy = AccessPolicy { admin_clients: vec![ADMIN.into()], control_plane_tenant: CONTROL_PLANE.into() };
+    let policy = AccessPolicy { admin_clients: vec![ADMIN.into()], control_plane_tenant: CONTROL_PLANE.into(), ..Default::default() };
     let server = ProxyServer::with_postgres(dir.path(), settings, unknown).await.unwrap().with_access_policy(policy);
     Harness {
         service: connect(server.for_caller(Some(SERVICE.into()))),
