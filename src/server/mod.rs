@@ -1,3 +1,4 @@
+pub mod limits;
 // ---------------------------------------------------------
 // Server implementation
 // ---------------------------------------------------------
@@ -92,11 +93,14 @@ pub struct AccessPolicy {
     /// PROXYDB_CONTROL_PLANE_TENANT: the only tenant an admin caller reaches
     /// with the data methods, and one that cannot be put in maintenance.
     pub control_plane_tenant: String,
+    /// PROXYDB_LIMITED_CLIENTS / PROXYDB_LIMITS_MODE: callers that may
+    /// write only some tables (see `limits`).
+    pub write_limits: limits::WriteLimits,
 }
 
 impl Default for AccessPolicy {
     fn default() -> Self {
-        AccessPolicy { admin_clients: vec![], control_plane_tenant: "works-main-db".into() }
+        AccessPolicy { admin_clients: vec![], control_plane_tenant: "works-main-db".into(), write_limits: Default::default() }
     }
 }
 
@@ -348,6 +352,35 @@ impl ProxyServer {
         self.sqlite.checkpoint_all().await;
     }
 
+    // A limited caller's statement: refused unless it writes only the
+    // caller's tables (N7.1). Callers that are not limited pass untouched.
+    fn check_limits(&self, sql: &str) -> Result<(), String> {
+        let Some(allowed) = self.access.write_limits.for_caller(self.caller.as_deref()) else {
+            return Ok(());
+        };
+        let Some(why) = limits::refusal(allowed, sql) else {
+            return Ok(());
+        };
+        if self.access.write_limits.report_only {
+            tracing::warn!(caller = self.caller.as_deref().unwrap_or(""), reason = %why, "limited client: would refuse (report mode)");
+            return Ok(());
+        }
+        tracing::warn!(caller = self.caller.as_deref().unwrap_or(""), reason = %why, "limited client refused");
+        Err(format!("{ERR_FORBIDDEN}{why}"))
+    }
+
+    // Scripts and provisioning: never for a limited caller.
+    fn refuse_if_limited(&self, what: &str) -> Result<(), String> {
+        if self.access.write_limits.for_caller(self.caller.as_deref()).is_none() {
+            return Ok(());
+        }
+        if self.access.write_limits.report_only {
+            tracing::warn!(caller = self.caller.as_deref().unwrap_or(""), what, "limited client: would refuse (report mode)");
+            return Ok(());
+        }
+        Err(format!("{ERR_FORBIDDEN}{what} is not allowed for this client"))
+    }
+
     // Validates the tenant id and returns it resolved, with its engine,
     // after the caller and maintenance checks for what the request does.
     async fn engine_for_access(&self, tenant_id: &str, access: Access<'_>) -> Result<(TenantRef, &dyn Engine), String> {
@@ -457,6 +490,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<ResultSet, String> {
         let start = Instant::now();
         let result = async {
+            self.check_limits(&sql)?;
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Read(&sql)).await?;
             engine.query(&t, &sql, &params).await
         }
@@ -473,6 +507,9 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<BatchResult, String> {
         let start = Instant::now();
         let result = async {
+            for (sql, _) in &statements {
+                self.check_limits(sql)?;
+            }
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             if statements.is_empty() {
                 return Ok(BatchResult { results: vec![] });
@@ -499,6 +536,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<ExecuteResult, String> {
         let start = Instant::now();
         let result = async {
+            self.check_limits(&sql)?;
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             engine.execute(&t, &sql, &params).await
         }
@@ -535,6 +573,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<ResultSet, String> {
         let start = Instant::now();
         let result = async {
+            self.check_limits(&sql)?;
             let session = self.session(&tx_id)?;
             let guard = session.tx.lock().await;
             let tx = guard.as_ref().ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
@@ -557,6 +596,7 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<ExecuteResult, String> {
         let start = Instant::now();
         let result = async {
+            self.check_limits(&sql)?;
             let session = self.session(&tx_id)?;
             let guard = session.tx.lock().await;
             let tx = guard.as_ref().ok_or_else(|| format!("{ERR_TX_NOT_FOUND}{tx_id}"))?;
@@ -587,6 +627,7 @@ impl DatabaseProxy for ProxyServer {
     async fn execute_script(self, _ctx: context::Context, tenant_id: String, sql: String) -> Result<(), String> {
         let start = Instant::now();
         let result = async {
+            self.refuse_if_limited("a script")?;
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             engine.script(&t, &sql).await
         }
@@ -601,6 +642,7 @@ impl DatabaseProxy for ProxyServer {
     async fn provision_tenant(self, _ctx: context::Context, tenant_id: String) -> Result<(), String> {
         let start = Instant::now();
         let result = async {
+            self.refuse_if_limited("provisioning a tenant")?;
             validate_tenant_id(&tenant_id)?;
             if self.postgres.is_none() {
                 return Ok(());

@@ -62,7 +62,7 @@ struct Harness {
 }
 
 async fn start(db: &str, dir: &std::path::Path) -> (DatabaseProxyClient, DatabaseProxyClient) {
-    let policy = AccessPolicy { admin_clients: vec![ADMIN.into()], control_plane_tenant: "works-main-db".into() };
+    let policy = AccessPolicy { admin_clients: vec![ADMIN.into()], control_plane_tenant: "works-main-db".into(), ..Default::default() };
     let server = ProxyServer::with_postgres(dir, settings(db), UnknownTenant::Sqlite).await.unwrap().with_access_policy(policy);
     (connect(server.for_caller(Some(SERVICE.into()))), connect(server.for_caller(Some(ADMIN.into()))))
 }

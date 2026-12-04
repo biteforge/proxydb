@@ -207,6 +207,21 @@ fn access_policy() -> proxydb::AccessPolicy {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
+    // Callers that may write only some tables (N7.1). A malformed list
+    // stops the server: a typo must not quietly let a client write anything.
+    p.write_limits = match proxydb::WriteLimits::parse(
+        &std::env::var("PROXYDB_LIMITED_CLIENTS").unwrap_or_default(),
+        &std::env::var("PROXYDB_LIMITS_MODE").unwrap_or_default(),
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    for (who, tables) in &p.write_limits.clients {
+        tracing::info!(caller = %who, tables = tables.len(), report_only = p.write_limits.report_only, "limited client");
+    }
     if let Ok(t) = std::env::var("PROXYDB_CONTROL_PLANE_TENANT") {
         p.control_plane_tenant = t;
     }
