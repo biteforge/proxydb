@@ -5,7 +5,7 @@
 // engine proxydb has always had, moved here from lib.rs unchanged in
 // behaviour (docs/plan/postgres.md Phase 0).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,6 +127,58 @@ impl SqliteEngine {
                 apply_pragma(conn, entry.key(), "PRAGMA wal_checkpoint(TRUNCATE);").await;
             }
         }
+    }
+
+    // A consistent copy of every tenant file changed since its last copy,
+    // into `dir` (works-storefront docs/plan/web-builder-to-nine.md N0.2).
+    // Taken by this process, on the tenant's own connection under its lock,
+    // with `VACUUM INTO`: nothing outside proxydb ever opens a live tenant
+    // file, which is how files were corrupted before. A copy is written to
+    // `<tenant>.db.part` and renamed, so `dir` only ever holds whole copies.
+    // Returns (copied, unchanged, failures).
+    pub(crate) async fn snapshot_changed(&self, dir: &Path) -> (usize, usize, Vec<(String, String)>) {
+        let (mut copied, mut unchanged, mut failed) = (0, 0, Vec::new());
+        let Ok(files) = std::fs::read_dir(&self.data_dir) else {
+            return (0, 0, vec![("*".into(), format!("cannot read {}", self.data_dir.display()))]);
+        };
+        let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        for f in files.flatten() {
+            let path = f.path();
+            let Some(tenant) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".db")).map(str::to_string) else {
+                continue;
+            };
+            if tenant.is_empty() || tenant.starts_with('.') {
+                continue;
+            }
+            let wal = self.data_dir.join(format!("{tenant}.db-wal"));
+            let changed_at = [mtime(&path), mtime(&wal)].into_iter().flatten().max();
+            let dst = dir.join(format!("{tenant}.db"));
+            if let (Some(c), Some(d)) = (changed_at, mtime(&dst)) {
+                if d >= c {
+                    unchanged += 1;
+                    continue;
+                }
+            }
+            let part = dir.join(format!("{tenant}.db.part"));
+            let _ = std::fs::remove_file(&part);
+            let entry = self.tenant_entry(&tenant);
+            let result = async {
+                let mut guard = entry.state.lock().await;
+                let conn = self.get_or_open_connection(&tenant, &mut guard).await?;
+                let target = part.to_string_lossy().replace('\'', "''");
+                conn.execute(&format!("VACUUM INTO '{target}'"), ()).await.map_err(|e| format!("{ERR_SQL}{e}"))?;
+                Ok::<(), String>(())
+            }
+            .await;
+            match result.and_then(|()| std::fs::rename(&part, &dst).map_err(|e| e.to_string())) {
+                Ok(()) => copied += 1,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part);
+                    failed.push((tenant, e));
+                }
+            }
+        }
+        (copied, unchanged, failed)
     }
 
     // Whether a tenant's file exists, without creating it.

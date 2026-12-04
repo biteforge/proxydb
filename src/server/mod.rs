@@ -341,6 +341,12 @@ impl ProxyServer {
         tracing::warn!(tenant_id = %session.tenant_id, tx_id, reason, "transaction auto-rolled-back");
     }
 
+    // Copies every SQLite tenant changed since its last copy into `dir`
+    // (N0.2); see SqliteEngine::snapshot_changed.
+    pub async fn snapshot_sqlite(&self, dir: &std::path::Path) -> (usize, usize, Vec<(String, String)>) {
+        self.sqlite.snapshot_changed(dir).await
+    }
+
     // Drops idle SQLite tenant connections; see SqliteEngine::evict_idle.
     pub fn evict_idle(&self, idle_timeout: Duration) -> usize {
         self.sqlite.evict_idle(idle_timeout)

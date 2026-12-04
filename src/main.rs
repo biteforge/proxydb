@@ -46,6 +46,40 @@ fn spawn_idle_eviction_sweep(server: ProxyServer, idle_timeout: Duration) {
 }
 
 // ---------------------------------------------------------
+// 1a. Snapshots for backup (PROXYDB_SNAPSHOT_DIR)
+// ---------------------------------------------------------
+// Every PROXYDB_SNAPSHOT_EVERY_SECS (900), a consistent copy of each SQLite
+// tenant changed since its last one goes into the directory, for a backup
+// job to send off the host (works-storefront docs/plan/web-builder-to-nine.md
+// N0.2; works-server deployment/backup). `.last-run` there holds the time of
+// the last pass that copied everything it tried to, so a job uploading a
+// stale directory can tell.
+fn spawn_snapshots(server: ProxyServer, dir: std::path::PathBuf, every: Duration) {
+    tokio::spawn(async move {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::error!(error = %e, dir = %dir.display(), "snapshot directory cannot be created; no snapshots");
+            return;
+        }
+        let mut ticker = tokio::time::interval(every);
+        loop {
+            ticker.tick().await;
+            let started = std::time::Instant::now();
+            let (copied, unchanged, failed) = server.snapshot_sqlite(&dir).await;
+            metrics::counter!("proxydb_snapshot_failures_total").increment(failed.len() as u64);
+            for (tenant, e) in &failed {
+                tracing::error!(%tenant, error = %e, "tenant snapshot failed");
+            }
+            if failed.is_empty() {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                metrics::gauge!("proxydb_snapshot_last_success_timestamp_seconds").set(now as f64);
+                let _ = std::fs::write(dir.join(".last-run"), format!("{now}\n"));
+            }
+            tracing::info!(copied, unchanged, failed = failed.len(), ms = started.elapsed().as_millis() as u64, "tenant snapshots");
+        }
+    });
+}
+
+// ---------------------------------------------------------
 // 1b. Idle transaction eviction
 // ---------------------------------------------------------
 // An open interactive transaction (begin_transaction) holds its tenant's
@@ -336,6 +370,11 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1800);
     spawn_idle_eviction_sweep(server_state.clone(), Duration::from_secs(idle_timeout_secs));
+    if let Some(dir) = std::env::var("PROXYDB_SNAPSHOT_DIR").ok().filter(|d| !d.trim().is_empty()) {
+        let every = std::env::var("PROXYDB_SNAPSHOT_EVERY_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(900u64).max(60);
+        tracing::info!(dir = %dir, every_secs = every, "tenant snapshots on");
+        spawn_snapshots(server_state.clone(), dir.into(), Duration::from_secs(every));
+    }
 
     let tx_timeout_secs: u64 = std::env::var("PROXYDB_TX_TIMEOUT_SECS")
         .ok()
