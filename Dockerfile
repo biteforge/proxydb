@@ -1,4 +1,4 @@
-FROM rust:1.96-alpine3.21 AS builder
+FROM rust:1.97-alpine AS builder
 
 WORKDIR /app
 
@@ -11,21 +11,21 @@ COPY src ./src
 RUN cargo build --locked --release --bin proxydb-server \
 	&& strip /app/target/release/proxydb-server
 
-FROM debian:buster-slim AS runtime
+FROM debian:bookworm-slim AS runtime
 
 WORKDIR /app
 
-RUN sed -i 's/deb.debian.org/archive.debian.org/g' /etc/debian/lists/* 2>/dev/null || true && \
-    sed -i 's/security.debian.org/archive.debian.org/g' /etc/debian/lists/* 2>/dev/null || true && \
-    sed -i 's/deb.debian.org/archive.debian.org/g' /etc/apt/sources.list && \
-    sed -i 's/security.debian.org/archive.debian.org/g' /etc/apt/sources.list && \
-    sed -i '/buster-updates/d' /etc/apt/sources.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends lsof && \
-    rm -rf /var/lib/apt/lists/*
+# Debian 12. Debian 10 (buster) stopped getting security fixes in 2024, so
+# its OS findings could never close. The binary is static musl, so the base
+# only matters for the healthcheck: works-server's compose file probes the
+# RPC port with bash's /dev/tcp, and bash is in the base. Nothing else is
+# installed. lsof was dropped, because it pulled Kerberos in through
+# libtirpc. `apt-get upgrade` takes fixes published after the base was cut.
+RUN apt-get update \
+	&& apt-get upgrade -y \
+	&& rm -rf /var/lib/apt/lists/*
 
-
-# Create an unprivileged user without depending on retired buster package repos.
+# Create an unprivileged user.
 RUN groupadd --system app \
 	&& useradd --system --gid app --create-home --home-dir /app app
 
