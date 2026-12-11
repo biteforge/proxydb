@@ -31,7 +31,9 @@ rustls-pemfile = "2.2.0"
 # Server-only deps: gated behind the `server` feature (see [features] below)
 # so a client-only consumer (e.g. books-core) doesn't pull these in.
 axum = { version = "0.8.9", optional = true }
-libsql = { version = "0.9.30", optional = true }
+# Local files only (Builder::new_local): remote, replication, sync and tls
+# would bring hyper-rustls 0.25, rustls 0.22 and webpki 0.102 for nothing.
+libsql = { version = "0.9.30", optional = true, default-features = false, features = ["core"] }
 dashmap = { version = "6.1.0", optional = true }
 serde_json = { version = "1.0.150", optional = true }
 futures = { version = "0.3.32", optional = true }
