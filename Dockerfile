@@ -17,12 +17,12 @@ WORKDIR /app
 
 # Debian 12. Debian 10 (buster) stopped getting security fixes in 2024, so
 # its OS findings could never close. The binary is static musl, so the base
-# only matters for the healthcheck tool: lsof, because works-server's compose
-# healthcheck runs `lsof -i :8443`. `apt-get upgrade` takes fixes published
-# after the base image was cut.
+# only matters for the healthcheck: works-server's compose file probes the
+# RPC port with bash's /dev/tcp, and bash is in the base. Nothing else is
+# installed. lsof was dropped, because it pulled Kerberos in through
+# libtirpc. `apt-get upgrade` takes fixes published after the base was cut.
 RUN apt-get update \
 	&& apt-get upgrade -y \
-	&& apt-get install -y --no-install-recommends lsof \
 	&& rm -rf /var/lib/apt/lists/*
 
 # Create an unprivileged user.
