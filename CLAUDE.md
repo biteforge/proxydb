@@ -38,6 +38,8 @@ and the client.
 
 ```bash
 cargo test                                  # 45 tests, no network, no TLS
+cargo check --lib --no-default-features    # the client-only build every worksh-io consumer uses;
+                                            # `cargo test` builds `server` and never sees a missing cfg gate
 
 # The Postgres engine, against a real Postgres (OrbStack, port 5433):
 docker run -d --name proxydb-pg-primary -p 5433:5432 \
