@@ -183,6 +183,7 @@ pub(crate) struct PostgresEngine {
     // connection together (ms), before it is refused (lean-runtime phase R).
     checkout_timeout_ms: AtomicU64,
     max_result_bytes: std::sync::atomic::AtomicUsize,
+    replica_poll_ms: Arc<AtomicU64>,
 }
 
 /// The default wait for a pooled connection: under the 10 s a tarpc caller
@@ -212,8 +213,9 @@ impl PostgresEngine {
             map: DashMap::new(),
             horizon: Duration::from_millis(settings.max_replica_lag_ms) + Duration::from_secs(1),
         });
+        let poll_ms = Arc::new(AtomicU64::new(25));
         if !replicas.is_empty() {
-            tokio::spawn(poll_replicas(pool.clone(), replicas.clone()));
+            tokio::spawn(poll_replicas(pool.clone(), replicas.clone(), poll_ms.clone()));
         }
         Ok(PostgresEngine {
             pool,
@@ -227,6 +229,7 @@ impl PostgresEngine {
             fences,
             checkout_timeout_ms: AtomicU64::new(DEFAULT_CHECKOUT_TIMEOUT.as_millis() as u64),
             max_result_bytes: std::sync::atomic::AtomicUsize::new(0),
+            replica_poll_ms: poll_ms,
         })
     }
 
@@ -249,6 +252,10 @@ impl PostgresEngine {
         let horizon = self.fences.horizon;
         self.fences.map.retain(|_, (_, at)| at.elapsed() < horizon);
         closed
+    }
+
+    pub(crate) fn set_replica_poll(&self, every: Duration) {
+        self.replica_poll_ms.store(every.as_millis().max(1) as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn set_max_result_bytes(&self, max: usize) {
@@ -350,10 +357,11 @@ impl PostgresEngine {
 // Every 25 ms: where the primary's WAL is, how far each replica has
 // replayed it, and how long ago that was. A replica that cannot be reached is
 // down until it answers again.
-async fn poll_replicas(primary: Pool, replicas: Vec<Arc<Replica>>) {
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
+async fn poll_replicas(primary: Pool, replicas: Vec<Arc<Replica>>, every_ms: Arc<AtomicU64>) {
     loop {
-        tick.tick().await;
+        // PROXYDB_PG_REPLICA_POLL_MS (lean-runtime L2): slower polling means
+        // more fenced reads fall back to the primary, never a stale read.
+        tokio::time::sleep(Duration::from_millis(every_ms.load(Ordering::Relaxed).max(1))).await;
         let primary_lsn = match primary.get().await {
             Ok(c) => c
                 .query_one("SELECT pg_current_wal_insert_lsn()::text", &[])

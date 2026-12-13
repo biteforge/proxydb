@@ -8,7 +8,10 @@ RUN apk add --no-cache musl-dev
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --locked --release --bin proxydb-server \
+# The lite image (lean-runtime D8), SQLite only:
+#   docker build --build-arg CARGO_FEATURES="--no-default-features --features server" -t proxydb:lite .
+ARG CARGO_FEATURES=""
+RUN cargo build --locked --release --bin proxydb-server $CARGO_FEATURES \
 	&& strip /app/target/release/proxydb-server
 
 # The runtime image has no shell or tools to create directories, so make

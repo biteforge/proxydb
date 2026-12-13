@@ -258,3 +258,23 @@ async fn the_boot_backfill_records_every_sqlite_file() {
     let status = h.service.tenant_status(ctx(), a).await.unwrap().unwrap();
     assert_eq!((status.backend.as_str(), status.state.as_str()), ("sqlite", "active"));
 }
+
+// Lean-runtime L2 caches file-backed answers too. A tenant first seen
+// without a row (so answered "sqlite") and then provisioned on Postgres
+// must be routed to Postgres at once, not after the cache's 30 s.
+#[tokio::test]
+async fn a_cached_sqlite_answer_is_dropped_when_the_tenant_is_provisioned() {
+    let h = harness_with(UnknownTenant::Sqlite, &[]).await;
+    let t = format!("new_{}", uuid::Uuid::new_v4().simple());
+    assert_eq!(h.service.tenant_status(ctx(), t.clone()).await.unwrap().unwrap().backend, "sqlite");
+    h.service.provision_tenant(ctx(), t.clone()).await.unwrap().unwrap();
+    assert_eq!(h.service.tenant_status(ctx(), t.clone()).await.unwrap().unwrap().backend, "postgres");
+
+    // And a cached SQLite tenant's new window applies at once.
+    let s = format!("file_{}", uuid::Uuid::new_v4().simple());
+    h.service.execute_script(ctx(), s.clone(), "CREATE TABLE n (v INTEGER)".into()).await.unwrap().unwrap();
+    assert_eq!(h.read(&s).await.unwrap(), vec![vec![ProxyValue::Integer(0)]]);
+    h.service.provision_tenant(ctx(), s.clone()).await.unwrap().unwrap();
+    h.window(&s, "read_only", None, None).await.unwrap();
+    assert!(h.write(&s).await.unwrap_err().starts_with(proxydb::ERR_TENANT_MAINTENANCE));
+}

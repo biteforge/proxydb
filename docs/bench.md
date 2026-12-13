@@ -49,9 +49,17 @@ ops/s, 60 s, then a 200 MB result.
 Baseline taken 2026-12-14 with `sample/bench/run.sh` as above.
 | L1, `PROXYDB_PROFILE=small` | 128 MiB / 0.5 | **55–60 MiB** (4 runs) | 1.2–7.6 / **45–63** ms (median ≈ 54) | 54–100 ms | **refused in 0.1 s**, server up | 32 tenants open at most, 48 MiB SQLite heap ceiling |
 | L1, `standard` | 1 GiB / 0.5 | 362 MiB | 24.3 / 111 ms | 111 ms | returned, 206 MB | `standard` keeps its old limits. Latency is the baseline's |
+| L2, `small` | 128 MiB / 0.5 | 55–60 MiB, RSS 61 MiB | 1.4–4.6 / 55–65 ms | 70–103 ms | refused | image 19.6 MB (was 22.5). Within L1's noise |
+| L2 lite, `small` | 128 MiB / 0.5 | 55–64 MiB, RSS 61 MiB | 1.9–4.0 / 46–58 ms | 45–61 ms | refused | image **17.7 MB**, no Postgres engine. Within L1's noise |
+| L2 + mimalloc, `small` | 128 MiB / 0.5 | 65–109 MiB, **RSS 100 MiB** | 2.1–2.9 / 48–53 ms | 62–102 ms | refused | 60 MiB RSS with `MIMALLOC_PURGE_DELAY=0`, no faster. Kept opt-in (`--features mimalloc`) |
 
 Runs are noisy at half a CPU: the stack's 27 containers share the OrbStack
 VM. Compare medians of several runs, not single numbers. After L1, `small`
 holds the memory budget with room to spare, and reads miss the 50 ms p99
 target by a few ms. L3 (SQLite off the async workers) is aimed at that
 tail.
+
+L2 (allocator, LTO, debug-level spans, the registry cache, the lite build)
+moved nothing past the noise at this load. Reads still wait behind
+`GROUP BY`s on the async workers, which L3 removes. The lite build saves
+image size, not memory: the Postgres code is cold when no tenant uses it.

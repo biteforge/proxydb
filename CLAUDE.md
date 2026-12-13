@@ -38,9 +38,12 @@ and the client.
 ## Commands
 
 ```bash
-cargo test                                  # 45 tests, no network, no TLS
+cargo test                                  # ~93 tests, no network
 cargo check --lib --no-default-features    # the client-only build every worksh-io consumer uses;
                                             # `cargo test` builds `server` and never sees a missing cfg gate
+cargo test --no-default-features --features server   # the lite build (no Postgres engine); keeps the
+                                            # `postgres` cfg gates honest. Image: --build-arg
+                                            # CARGO_FEATURES="--no-default-features --features server"
 
 # The Postgres engine, against a real Postgres (OrbStack, port 5433):
 docker run -d --name proxydb-pg-primary -p 5433:5432 \
@@ -101,6 +104,8 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_MAX_RESULT_MB` | 0 = none (`small` 32) | a bigger result is refused with `ERR_SQL`; counts a batch's results together. Also sets the frame limit |
 | `PROXYDB_MAX_FRAME_MB` | 64 | the largest request, when a result cap is set (one limit covers both directions, so it is at least 2 × the result cap + 1 MiB) |
 | `PROXYDB_MAX_INFLIGHT` | 1024 (`small` 64) | requests that may wait on a tenant at once; tx_query/tx_execute/commit/rollback never wait for a slot |
+| `PROXYDB_PG_REPLICA_POLL_MS` | 25 (`small` 200) | how often replica lag is polled; slower means more fenced reads go to the primary, never a stale one |
+| `PROXYDB_WORKER_THREADS` | one per usable core | tokio worker threads |
 | `PROXYDB_PG_IDLE_SECS` | 300 (`small` 60) | pooled Postgres connections idle longer are closed |
 | `PROXYDB_PG_CHECKOUT_TIMEOUT_MS` | 5000 | how long a Postgres request waits for its tenant permit and a pooled connection, then fails with `ERR_DB_CONNECT` |
 | `PROXYDB_SHUTDOWN_GRACE_SECS` | 10 | after SIGTERM, how long connected clients may keep using their channels before they are closed |

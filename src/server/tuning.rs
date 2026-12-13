@@ -65,6 +65,11 @@ pub struct Tuning {
     /// Pooled Postgres connections idle longer than this are closed
     /// (`PROXYDB_PG_IDLE_SECS`).
     pub pg_idle: Duration,
+    /// How often replica lag is polled (`PROXYDB_PG_REPLICA_POLL_MS`).
+    pub pg_replica_poll: Duration,
+    /// Tokio worker threads (`PROXYDB_WORKER_THREADS`); 0 = one per core the
+    /// process may use.
+    pub worker_threads: usize,
 }
 
 const MIB: usize = 1 << 20;
@@ -90,6 +95,8 @@ impl Tuning {
                 pg_write_pool_max: 32,
                 pg_read_pool_max: 32,
                 pg_idle: Duration::from_secs(300),
+                pg_replica_poll: Duration::from_millis(25),
+                worker_threads: 0,
             },
             Profile::Small => Tuning {
                 profile,
@@ -102,6 +109,8 @@ impl Tuning {
                 pg_write_pool_max: 8,
                 pg_read_pool_max: 4,
                 pg_idle: Duration::from_secs(60),
+                pg_replica_poll: Duration::from_millis(200),
+                worker_threads: 0,
             },
         }
     }
@@ -157,6 +166,12 @@ impl Tuning {
         if let Some(v) = num(&get, "PROXYDB_PG_IDLE_SECS")? {
             t.pg_idle = Duration::from_secs(v);
         }
+        if let Some(v) = num(&get, "PROXYDB_PG_REPLICA_POLL_MS")? {
+            t.pg_replica_poll = Duration::from_millis(v);
+        }
+        if let Some(v) = num(&get, "PROXYDB_WORKER_THREADS")? {
+            t.worker_threads = v;
+        }
         Ok(t)
     }
 
@@ -194,6 +209,16 @@ mod tests {
         assert_eq!(t.sqlite.max_result_bytes, 32 * MIB);
         assert_eq!(t.sqlite_heap_mb, 48);
         assert_eq!(t.max_inflight, 64);
+    }
+
+    #[test]
+    fn replica_poll_and_worker_threads_are_read() {
+        let t = Tuning::from_vars(vars(&[])).unwrap();
+        assert_eq!((t.pg_replica_poll, t.worker_threads), (Duration::from_millis(25), 0));
+        let t = Tuning::from_vars(vars(&[("PROXYDB_PROFILE", "small")])).unwrap();
+        assert_eq!(t.pg_replica_poll, Duration::from_millis(200));
+        let t = Tuning::from_vars(vars(&[("PROXYDB_PG_REPLICA_POLL_MS", "50"), ("PROXYDB_WORKER_THREADS", "2")])).unwrap();
+        assert_eq!((t.pg_replica_poll, t.worker_threads), (Duration::from_millis(50), 2));
     }
 
     #[test]

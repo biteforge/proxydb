@@ -264,6 +264,16 @@ async fn build_engines(tuning: &proxydb::Tuning) -> anyhow::Result<ProxyServer> 
     if !names.contains(&"postgres") {
         return Ok(ProxyServer::new("./data"));
     }
+    #[cfg(not(feature = "postgres"))]
+    let _ = tuning;
+    #[cfg(not(feature = "postgres"))]
+    anyhow::bail!("PROXYDB_ENGINES names postgres, but this is the lite build, without the Postgres engine");
+    #[cfg(feature = "postgres")]
+    build_postgres(tuning, &engines).await
+}
+
+#[cfg(feature = "postgres")]
+async fn build_postgres(tuning: &proxydb::Tuning, engines: &str) -> anyhow::Result<ProxyServer> {
     let tx_timeout_secs: u64 = env_or("PROXYDB_TX_TIMEOUT_SECS", 30);
     let settings = proxydb::PgSettings {
         primary_url: std::env::var("PROXYDB_PG_PRIMARY_URL")
@@ -344,8 +354,27 @@ fn healthcheck(wait: Duration) -> bool {
     stream.read_exact(&mut head).is_ok() && head.starts_with(b"HTTP/1.") && &head[9..12] == b"200"
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+// Feature `mimalloc` (off by default): see Cargo.toml and docs/bench.md.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() -> anyhow::Result<()> {
+    // Read before the runtime exists: it sizes the runtime.
+    let threads = proxydb::Tuning::from_env().map_err(anyhow::Error::msg)?;
+    let mut rt = tokio::runtime::Builder::new_multi_thread();
+    rt.enable_all();
+    if threads.worker_threads > 0 {
+        rt.worker_threads(threads.worker_threads);
+    }
+    // Blocking threads are for SQLite calls (L3): one per open connection is
+    // all that can run at once, since each connection is used by one caller
+    // at a time. Tokio's default is 512.
+    rt.max_blocking_threads(threads.sqlite.max_open.clamp(16, 512) + 8);
+    rt.build()?.block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     // `proxydb-server --healthcheck`: exit 0 when the server says it is
     // ready, 1 otherwise. The container image has no shell, so this is what
     // compose's healthcheck runs.
