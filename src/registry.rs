@@ -180,7 +180,7 @@ impl Registry {
         Registry { pg: Some(pg), sqlite_dir, unknown, cache: DashMap::new() }
     }
 
-    fn sqlite_ref(tenant_id: &str) -> TenantRef {
+    pub(crate) fn sqlite_ref(tenant_id: &str) -> TenantRef {
         TenantRef {
             id: tenant_id.to_string(),
             backend: Backend::Sqlite,

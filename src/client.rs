@@ -427,6 +427,10 @@ impl Transaction {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Commits. An error here does **not** prove nothing was written: if
+    /// the connection died after the server committed, the caller gets an
+    /// error for a commit that landed. Never resend a commit; read something
+    /// back to find out.
     pub async fn commit(mut self) -> anyhow::Result<()> {
         self.finished = true;
         self.inner

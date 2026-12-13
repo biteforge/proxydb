@@ -386,3 +386,66 @@ async fn constraint_violations_read_as_sqlite_words_them() {
     let check = h.exec(&t, "INSERT INTO c VALUES ('4', 'B', 0)", vec![]).await.unwrap_err();
     assert!(check.starts_with(&format!("{}CHECK constraint failed: ", proxydb::ERR_SQL)), "{check}");
 }
+
+// Lean-runtime phase R: a request waiting for a pooled connection gives up
+// after the checkout timeout with a proxydb error, instead of waiting for the
+// caller's deadline.
+async fn harness_with_pool(write_pool_max: usize, tenant_concurrency: usize) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let url = fresh_database().await;
+    let settings = PgSettings { write_pool_max, tenant_concurrency, ..settings(url, false) };
+    let server = ProxyServer::with_postgres(dir.path(), settings, UnknownTenant::Refuse)
+        .await
+        .expect("server")
+        .with_pg_checkout_timeout(Duration::from_millis(300));
+    let (ct, st) = tarpc::transport::channel::unbounded();
+    tokio::spawn(proxydb::serve_connection(server::BaseChannel::with_defaults(st), server.clone()));
+    let client = DatabaseProxyClient::new(client::Config::default(), ct).spawn();
+    Harness { client, server, _dir: dir }
+}
+
+#[tokio::test]
+async fn a_full_pool_refuses_after_the_checkout_timeout() {
+    // A pool of two: provisioning needs two at once, and the engine never
+    // builds a smaller one.
+    let h = harness_with_pool(1, 4).await;
+    let a = h.tenant("ckpa").await;
+    let b = h.tenant("ckpb").await;
+
+    // Two open transactions hold both connections.
+    let tx = h.client.begin_transaction(ctx(), a.clone()).await.unwrap().expect("begin a");
+    let tx_b = h.client.begin_transaction(ctx(), b.clone()).await.unwrap().expect("begin b");
+    let started = std::time::Instant::now();
+    let err = h
+        .client
+        .execute_query(ctx(), b.clone(), "SELECT 1".into(), vec![])
+        .await
+        .unwrap()
+        .expect_err("no connection is free");
+    assert!(err.starts_with(proxydb::ERR_DB_CONNECT) && err.contains("pool busy"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5), "refused after the timeout, not the deadline");
+
+    // Freed, it serves again.
+    h.client.rollback_transaction(ctx(), tx).await.unwrap().expect("rollback");
+    h.client.rollback_transaction(ctx(), tx_b).await.unwrap().expect("rollback b");
+    h.client.execute_query(ctx(), b, "SELECT 1".into(), vec![]).await.unwrap().expect("query");
+}
+
+#[tokio::test]
+async fn a_tenant_at_its_concurrency_limit_refuses_after_the_checkout_timeout() {
+    let h = harness_with_pool(4, 1).await;
+    let a = h.tenant("ckta").await;
+    let b = h.tenant("cktb").await;
+
+    let tx = h.client.begin_transaction(ctx(), a.clone()).await.unwrap().expect("begin");
+    let err = h
+        .client
+        .execute_query(ctx(), a.clone(), "SELECT 1".into(), vec![])
+        .await
+        .unwrap()
+        .expect_err("the tenant's only permit is taken");
+    assert!(err.starts_with(proxydb::ERR_DB_CONNECT) && err.contains("connections busy"), "{err}");
+    // Another tenant is not held up.
+    h.client.execute_query(ctx(), b, "SELECT 1".into(), vec![]).await.unwrap().expect("other tenant");
+    h.client.rollback_transaction(ctx(), tx).await.unwrap().expect("rollback");
+}

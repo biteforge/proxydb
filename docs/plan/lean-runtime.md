@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Nothing below is built except §0. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -154,14 +154,14 @@ only, and no `ERR_*` text changes.
 
 ### R: robustness first (small, no contract change)
 
-- [ ] **Concurrent, bounded TLS handshakes.** Each accepted socket does its
+- [x] **Concurrent, bounded TLS handshakes.** Each accepted socket does its
       handshake in its own task, under `PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS`
       (default 10), with at most `PROXYDB_MAX_HANDSHAKES` (default 64,
       `small` 16) in flight. A socket that times out is closed and counted
       (`proxydb_tls_handshake_failures_total{reason}`). Test: a raw TCP
       connection that never speaks TLS doesn't stop a second, real client
       from connecting and querying.
-- [ ] **A panic fails one request, not the process.** `serve_connection`
+- [x] **A panic fails one request, not the process.** `serve_connection`
       runs each request future in `tokio::spawn` and awaits the
       `JoinHandle` inside `for_each_concurrent`, so graceful shutdown still
       drains every request. tarpc checks the deadline inside the request
@@ -170,7 +170,7 @@ only, and no `ERR_*` text changes.
       `proxydb_request_panics_total` counts it. Test: a `#[cfg(test)]` hook
       panics inside one request, and the next request on the same channel
       succeeds.
-- [ ] **SQLite never relies on libsql's drop to roll back.** On a failed
+- [x] **SQLite never relies on libsql's drop to roll back.** On a failed
       COMMIT (interactive or batch): if `conn.is_autocommit()` is false,
       send ROLLBACK ourselves. If that fails, **evict the connection** (as
       `abort_batch` already does) and stop the tenant's lock being reused
@@ -181,18 +181,31 @@ only, and no `ERR_*` text changes.
       `ERR_TX_COMMIT` keeps SQLite's reason), plus a `#[cfg(test)]` hook
       that makes the ROLLBACK fail: the tenant gets a fresh connection, and
       the process stays up.
-- [ ] **Postgres checkout timeout.** `PROXYDB_PG_CHECKOUT_TIMEOUT_MS`
+- [x] **Postgres checkout timeout.** `PROXYDB_PG_CHECKOUT_TIMEOUT_MS`
       (default 5000) on `pool.get()` and on the tenant permit. When it
       expires, the request fails with
       `ERR_DB_CONNECT connection pool busy (32 in use)`, an existing prefix
       (D3). Before choosing the text, check how works-core classifies
       `ERR_DB_CONNECT` (retry or fail).
-- [ ] **State the commit-outcome rule.** In CLAUDE.md and on
+- [x] **State the commit-outcome rule.** In CLAUDE.md and on
       `client::Tx::commit`: a commit that errors with `ERR_TX_COMMIT` or a
       transport error may have been applied, so never resend it; read
       something back to find out. Batches get a checkable answer in
       phase C (D9); interactive transactions keep this rule.
-- [ ] Fix the CLAUDE.md line on libsql's drop behaviour (table above).
+- [x] Fix the CLAUDE.md line on libsql's drop behaviour (table above).
+- [x] Found while testing: provisioning a tenant holds two Postgres
+      connections at once, so a primary pool of one waited on itself
+      forever. `primary_pool` now builds at least two.
+
+Done 2026-12-14 (`feat/phase-r`). Tests: `src/engine/sqlite.rs` (a failed
+commit leaves the tenant clean; a failed rollback abandons the connection
+instead of panicking, for both batches and interactive transactions),
+`src/server/mod.rs` (a panicking request fails alone), `tests/listen.rs`
+(a silent client doesn't block the next one, and this test fails against
+the old one-at-a-time accept loop; slow handshakes are closed; untrusted
+certificates are refused), `tests/postgres.rs` (pool and per-tenant
+checkout timeouts). Default suite, client-only build, and every
+`pg-tests` suite, including the replica suite, are green.
 
 ### L0: measure first (nothing changes for callers)
 

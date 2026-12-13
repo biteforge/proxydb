@@ -26,7 +26,8 @@ progress tracker.
 | `src/server/mod.rs` | `ProxyServer`: validation, routing to an engine, interactive transaction sessions and their idle sweep, metrics, `serve_connection` |
 | `src/engine/` | `Engine`/`EngineTx` traits; `sqlite.rs` (libsql), `postgres.rs` (schema + role per tenant, advisory lock per write), `translate.rs` (`?`→`$n` and the SQLite bridge rules) |
 | `src/registry.rs` | Which engine holds a tenant; the `proxydb.tenants` table on Postgres, and provisioning |
-| `src/main.rs` | The `proxydb-server` binary: mTLS listener, sweeps, `/metrics` and health on 9090, graceful shutdown |
+| `src/server/listen.rs` | The mTLS listener (`serve_tls`, `tls_acceptor`): concurrent, time-limited handshakes |
+| `src/main.rs` | The `proxydb-server` binary: env, sweeps, `/metrics` and health on 9090, graceful shutdown |
 | `sample/client/` | `proxydb-client` (a load client) and `proxydb-client-transaction-example` |
 | `tests/` | Integration tests over an in-process channel (`tests/common`) |
 
@@ -90,6 +91,9 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_TX_TIMEOUT_SECS` | 30 | an interactive transaction idle this long is rolled back |
 | `PROXYDB_METRICS_ADDR` | `0.0.0.0:9090` | Prometheus `/metrics` and health |
 | `PROXYDB_ENGINES` | `sqlite` | `sqlite`, `postgres`, or both; the Postgres variables are in `docs/plan/postgres.md` §3 |
+| `PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS` | 10 | a connection that hasn't finished its TLS handshake by then is closed |
+| `PROXYDB_MAX_HANDSHAKES` | 64 | TLS handshakes in progress at once |
+| `PROXYDB_PG_CHECKOUT_TIMEOUT_MS` | 5000 | how long a Postgres request waits for its tenant permit and a pooled connection, then fails with `ERR_DB_CONNECT` |
 | `PROXYDB_SHUTDOWN_GRACE_SECS` | 10 | after SIGTERM, how long connected clients may keep using their channels before they are closed |
 | `PROXYDB_REQUIRE_PGVECTOR` | off | `1`: the Postgres engine refuses to boot without pgvector. Boot always creates it in `proxydb_fn` when the image carries it (`pgvector/pgvector:pg17`). Switch on in every environment before works-core's migration 0161 ships (works-core `docs/plan/native-agents.md` §8.2) |
 
@@ -105,8 +109,20 @@ The listen port is hardcoded to **8443**.
   Change the text and callers misclassify silently.
 - **Consumers pin a rev**, and works-server and works-consumer must pin the
   same one. A change here reaches nobody until each bumps its `rev`.
-- **A libsql `Transaction` does not roll back on drop.** Every exit path
-  commits or rolls back explicitly.
+- **End a SQLite transaction with `end_tx`, never with libsql's
+  `commit()`/`rollback()`.** Those consume the transaction, and when the
+  statement fails, dropping it runs libsql's own rollback with `.unwrap()`
+  (libsql 0.9.30): a ROLLBACK that fails too panics. `end_tx` sends
+  COMMIT/ROLLBACK itself, retries the rollback, and leaks the transaction
+  (resetting the tenant's connection) rather than let that Drop run.
+- **A failed commit may have landed.** When `commit_transaction` or a
+  batch fails with `ERR_TX_COMMIT` or a transport error, the commit may
+  still have been applied (the connection died after the server committed).
+  Never resend it: read something back to find out. The client never
+  resends a commit.
+- **A request runs in its own task** (`serve_connection`): a panic fails
+  that request and counts `proxydb_request_panics_total`; it no longer ends
+  the process. Dropping the connection future still aborts its requests.
 - **Never write a tenant's `.db` file while the server is running** — a
   concurrent writer outside libsql corrupts it. Stop the server first.
 - **"Stopped" means the process has exited, not that 8443 is closed.** On
