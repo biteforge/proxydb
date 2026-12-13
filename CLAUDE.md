@@ -111,6 +111,8 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_COMMIT_KEY_TTL_HOURS` | 24 | how long a keyed batch's key answers `commit_status` |
 | `PROXYDB_PG_REPLICA_POLL_MS` | 25 (`small` 200) | how often replica lag is polled; slower means more fenced reads go to the primary, never a stale one |
 | `PROXYDB_WORKER_THREADS` | one per usable core | tokio worker threads |
+| `PROXYDB_PG_CLUSTERS` | none | more Postgres clusters beside the registry's (`default`): `name=postgres://…\|replicas=postgres://…,…;name2=…` |
+| `PROXYDB_PG_PLACE` | `fewest` | where new Postgres tenants go: the cluster with the fewest, or a cluster's name |
 | `PROXYDB_PG_IDLE_SECS` | 300 (`small` 60) | pooled Postgres connections idle longer are closed |
 | `PROXYDB_PG_CHECKOUT_TIMEOUT_MS` | 5000 | how long a Postgres request waits for its tenant permit and a pooled connection, then fails with `ERR_DB_CONNECT` |
 | `PROXYDB_SHUTDOWN_GRACE_SECS` | 10 | after SIGTERM, how long connected clients may keep using their channels before they are closed |

@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C, L4, L5. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C, L4, L5, L6. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -526,6 +526,54 @@ committed, and never ran), Postgres in `tests/postgres.rs`, and
 stops skipping it).
 
 ### L6: several Postgres clusters (§7)
+
+- [x] `PROXYDB_PG_CLUSTERS` and `PROXYDB_PG_PLACE` (`fewest` by default,
+  or a cluster's name); a pin naming no configured cluster fails at boot.
+- [x] Each cluster has its own primary pool, replicas, poller and fences
+  (`PostgresEngine` per cluster, `TenantRef.cluster`); PROXYDB_PG_* tuning,
+  the checkout timeout and the idle reaper apply to every one.
+- [x] Provisioning creates the schema on the placed cluster; a move from
+  SQLite goes there too.
+- [x] Moving a tenant between clusters: `engine_preflight` /
+  `engine_migrate` with target `postgres:<cluster>`.
+- [x] A restart mid-move leaves the tenant where it was.
+
+Done 2026-12-14, with these changes from §7:
+- **The registry's own cluster is `default`, not `main`.** That is the
+  `cluster` column's default since the Postgres phase, so every existing
+  row already names it and nothing is migrated.
+- **No `min_idle`**: deadpool opens no connection until one is asked for,
+  so a configured but unused cluster holds none, and the L1 reaper closes
+  what a burst opened.
+- **A move between clusters** freezes the tenant (`migrating`: reads go
+  on), builds the target schema works-core supplies, and streams each
+  table with `COPY` from one REPEATABLE READ snapshot. It verifies each
+  table on both sides (row count, and an order-free hash of the rows), then
+  copies the sequences, views and triggers. Only a clean copy commits and
+  flips `cluster`. Generated columns are left for the target to compute,
+  and `_proxydb_commits` comes along (lean-runtime C). The preflight hash
+  of a Postgres tenant is each table's count and hash.
+- **The source schema is kept** after the flip, as a SQLite file is kept as
+  `.db.migrated`, for a way back. A later move back to that cluster drops
+  it first. Dropping it is an operator's step; there's no RPC for it yet.
+- The function schema (`proxydb_fn`, the SQLite functions, pgvector) is
+  created on every cluster's database (`CLUSTER_SQL`); the registry tables
+  only on `default`.
+- works-admin's move screen still sends `postgres` only. Offering
+  `postgres:<cluster>` there is works-admin's change.
+
+Tests (`tests/clusters.rs`, each cluster a database of its own): `fewest`
+alternates default, b, default, b (always default when the comparison is
+broken); a pin takes every tenant, and an unknown pin is refused; a tenant
+on b is read, written, batched and transacted there, survives a restart,
+and a proxydb without b refuses it by name (every tenant lands on default
+when routing ignores the cluster); a move to default and back carries
+2,500 rows, the generated column, the views, the commit key and the
+identity sequence (fails as "UNIQUE constraint failed" without the
+sequence copy); a stale preflight is refused; a move with a blocker
+leaves the tenant on b, writable, with nothing on default; a move cut by a
+restart is undone (fails when handled as a move from SQLite). The digest
+itself: order-free, and a 0.01 change shows (`migrate_cluster::tests`).
 
 ### L7: a tenant on an external Postgres server (§7a)
 

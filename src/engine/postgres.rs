@@ -54,6 +54,42 @@ pub struct PgSettings {
     pub replica_read_timeout_ms: u64,
 }
 
+/// One more Postgres cluster beside the default (lean-runtime L6): a
+/// primary and its replicas. Everything else comes from the default's
+/// [`PgSettings`]. `PROXYDB_PG_CLUSTERS` lists them as
+/// `name=postgres://…|replicas=postgres://…,postgres://…;name2=…`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterSpec {
+    pub name: String,
+    pub primary_url: String,
+    pub replica_urls: Vec<String>,
+}
+
+impl ClusterSpec {
+    pub fn parse_list(s: &str) -> Result<Vec<ClusterSpec>, String> {
+        let mut out = Vec::new();
+        for part in s.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            let (name, rest) = part.split_once('=').ok_or_else(|| format!("PROXYDB_PG_CLUSTERS: {part:?} is not name=url"))?;
+            let mut fields = rest.split('|');
+            let primary_url = fields.next().unwrap_or_default().trim().to_string();
+            let mut replica_urls = Vec::new();
+            for f in fields {
+                match f.trim().split_once('=') {
+                    Some(("replicas", list)) => {
+                        replica_urls.extend(list.split(',').map(str::trim).filter(|u| !u.is_empty()).map(String::from))
+                    }
+                    _ => return Err(format!("PROXYDB_PG_CLUSTERS: unknown field {f:?} for {name}")),
+                }
+            }
+            if primary_url.is_empty() {
+                return Err(format!("PROXYDB_PG_CLUSTERS: {name} has no URL"));
+            }
+            out.push(ClusterSpec { name: name.trim().to_string(), primary_url, replica_urls });
+        }
+        Ok(out)
+    }
+}
+
 /// `PROXYDB_PG_READ_ROUTING` (§4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadRouting {
@@ -1094,5 +1130,21 @@ impl EngineTx for PgTx {
 
     async fn rollback(mut self: Box<Self>) -> Result<(), String> {
         self.lease.end("ROLLBACK", ERR_TX_ROLLBACK).await
+    }
+}
+
+#[cfg(test)]
+mod cluster_spec_tests {
+    use super::ClusterSpec;
+
+    #[test]
+    fn the_cluster_list_parses() {
+        let got = ClusterSpec::parse_list("b=postgres://h1/db|replicas=postgres://r1/db, postgres://r2/db; c=postgres://h2/db").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ClusterSpec { name: "b".into(), primary_url: "postgres://h1/db".into(), replica_urls: vec!["postgres://r1/db".into(), "postgres://r2/db".into()] });
+        assert_eq!(got[1].replica_urls, Vec::<String>::new());
+        assert!(ClusterSpec::parse_list("").unwrap().is_empty());
+        assert!(ClusterSpec::parse_list("b").is_err());
+        assert!(ClusterSpec::parse_list("b=postgres://h|zones=x").is_err());
     }
 }
