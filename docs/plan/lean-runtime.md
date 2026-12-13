@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -233,32 +233,32 @@ it peaks at 557 MiB, with reads at p99 104 ms against a 50 ms target.
 
 ### L1: bound the memory
 
-- [ ] `PROXYDB_SQLITE_CACHE_KB` replaces the hardcoded 20 MB (`standard`
+- [x] `PROXYDB_SQLITE_CACHE_KB` replaces the hardcoded 20 MB (`standard`
       20000, `small` 2000).
-- [ ] **A process-wide SQLite ceiling**: `sqlite3_soft_heap_limit64`
+- [x] **A process-wide SQLite ceiling**: `sqlite3_soft_heap_limit64`
       (`PROXYDB_SQLITE_HEAP_MB`, `small` 48). Page caches shrink to stay
       under it, instead of every tenant keeping its own 20 MB. First verify
       that libsql-ffi exposes the call and that the bundled build honours it.
-- [ ] **A cap on open connections, oldest closed first**:
+- [x] **A cap on open connections, oldest closed first**:
       `PROXYDB_SQLITE_MAX_OPEN` (`small` 32). When the cap is reached, the
       least recently used idle tenant is evicted. A tenant that is in use
       (its mutex is held, or a transaction is open) is never evicted. The
       30-minute idle sweep stays, and `small` shortens it to 300 s.
-- [ ] Tenant open sends its PRAGMAs in one `execute_batch`.
-- [ ] `small`: `temp_store = DEFAULT` (sorts spill to files; point
+- [x] Tenant open sends its PRAGMAs in one `execute_batch`.
+- [x] `small`: `temp_store = DEFAULT` (sorts spill to files; point
       `SQLITE_TMPDIR` at a directory on the data volume and check that uid
       999 can write it in the distroless image). Check this against `docs/plan/postgres.md`'s read paths.
-- [ ] **Result cap**: `PROXYDB_MAX_RESULT_MB` (`standard` from L0's
+- [x] **Result cap**: `PROXYDB_MAX_RESULT_MB` (`standard` from L0's
       histogram, D12; `small` 32).
       Bytes are counted while the result is collected (both engines), and
       collection stops with
       `ERR_SQL result exceeds 32 MiB; page it with LIMIT/OFFSET`. In a
       batch, the batch rolls back.
-- [ ] **Frame cap**: inbound `max_frame_length` set to
+- [x] **Frame cap**: inbound `max_frame_length` set to
       `PROXYDB_MAX_FRAME_MB` (default 64, which is above the largest
       works-core migration script; check that first). `client.rs` gets the
       same cap (consumer `rev` bump).
-- [ ] **In-flight cap**: `PROXYDB_MAX_INFLIGHT` (`standard` 1024, `small`
+- [x] **In-flight cap**: `PROXYDB_MAX_INFLIGHT` (`standard` 1024, `small`
       64), a global semaphore acquired before a request touches an engine.
       **`tx_query`, `tx_execute`, `commit_transaction` and
       `rollback_transaction` bypass it.** They never take a tenant lock,
@@ -266,13 +266,43 @@ it peaks at 557 MiB, with reads at p99 104 ms against a 50 ms target.
       `serve_connection`'s comment describes: every permit held by requests
       waiting on a lock that only a starved transaction can release. A test
       fills the permits behind an open transaction and then commits it.
-- [ ] Postgres pools: an idle reaper (deadpool `retain` on a 60 s tick drops
+- [x] Postgres pools: an idle reaper (deadpool `retain` on a 60 s tick drops
       connections idle for more than `PROXYDB_PG_IDLE_SECS`). `small` pool
       maxima are 8 for writes and 4 for reads. Prune `tenant_permits` and
       `Fences` entries on the same tick.
-- [ ] `PROXYDB_PROFILE` (D2) and the §8 table in CLAUDE.md.
+- [x] `PROXYDB_PROFILE` (D2) and the §8 table in CLAUDE.md.
 - [ ] Consumers: bump the `rev` everywhere (the CLAUDE.md table, kept
-      identical), which also ships §0.
+      identical), which also ships §0. **Waits for these PRs to merge**: a
+      consumer can't pin a rev that is still on an unmerged branch.
+
+Done 2026-12-14, with these changes from the list above:
+- **One frame limit covers both directions.** tarpc's
+  `LengthDelimitedCodec` applies `max_frame_length` to replies too, so a
+  64 MiB request cap also cut every reply over 64 MiB. The bench caught it
+  as a 200 MB result that broke its connection. The limit is now
+  `frame_limit(request cap, result cap)`: at least twice the result cap
+  plus 1 MiB, and off when there is no result cap (`standard` until D12).
+  The result cap therefore counts a batch's results **together**.
+- **The client keeps an unbounded frame**, for the same reason: capping
+  what it reads would cap results.
+- **The heap limit needs libsql to start first.** libsql asserts that
+  SQLite wasn't initialised before it configured threading, and setting
+  the limit initialises SQLite. So `set_sqlite_heap_limit` opens an
+  in-memory database first. Called the obvious way, at boot, it would
+  have panicked proxydb on its first tenant.
+- **Postgres results stream** (`query_raw`), so the cap stops a big result
+  before it is all in memory. `client.query` buffered every row first.
+- The `standard` result cap stays off until D12's measurement.
+
+Tests: `tests/limits.rs` (result cap on reads, batches, batch totals,
+transactions; the in-flight cap with its transaction exemption, which
+deadlocks under a mutation that removes the exemption; temp-file sorts),
+`tests/sqlite_heap.rs` (66 MiB without the ceiling, under 16 MiB with an
+8 MiB one), `tests/listen.rs` (frame cap; a near-cap reply fits),
+max-open unit tests, `tuning` unit tests, and Postgres result cap and
+reaping. Bench: `small` peaks at 55–60 MiB at 128 MiB / 0.5 vCPU and
+refuses the 200 MB result. Read p99 is 45–63 ms against a 50 ms target
+(`docs/bench.md`).
 
 ### L2: cheaper CPU per request
 

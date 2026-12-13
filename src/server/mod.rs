@@ -1,5 +1,6 @@
 pub mod limits;
 pub mod listen;
+pub mod tuning;
 // ---------------------------------------------------------
 // Server implementation
 // ---------------------------------------------------------
@@ -25,6 +26,7 @@ use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL
 use crate::util::now_millis;
 use crate::engine::translate::reads_only;
 use crate::{
+    ERR_DB_BUILD,
     validate_tenant_id, BatchResult, DatabaseProxy, DatabaseProxyRequest, DatabaseProxyResponse, ExecuteResult,
     EngineJob, MaintenanceRequest, Preflight, ProxyValue, ResultSet, TargetSchema, TenantInfo, TenantStatus,
     ERR_DB_CONNECT, ERR_FORBIDDEN,
@@ -71,6 +73,9 @@ pub struct ProxyServer {
     // certificate (docs/plan/postgres.md §8a). Set per connection.
     caller: Option<Arc<str>>,
     access: Arc<AccessPolicy>,
+    // Requests served at once that may wait on a tenant (lean-runtime L1);
+    // None = no cap. Shared by every connection.
+    inflight: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Who a client certificate (DER) says the caller is: its first URI SAN,
@@ -116,6 +121,7 @@ impl ProxyServer {
             postgres: None,
             registry: Arc::new(Registry::sqlite_only(data_dir)),
             tx_sessions: Arc::new(DashMap::new()),
+            inflight: None,
             caller: None,
             access: Arc::new(AccessPolicy::default()),
         }
@@ -198,6 +204,35 @@ impl ProxyServer {
         self
     }
 
+    /// Applies the limits from `PROXYDB_PROFILE` and its variables
+    /// (lean-runtime L1). Call it while building the server, before it is
+    /// cloned into any connection: it panics otherwise.
+    pub fn with_tuning(mut self, t: &tuning::Tuning) -> Self {
+        Arc::get_mut(&mut self.sqlite)
+            .expect("with_tuning is called before the server is shared")
+            .set_options(t.sqlite.clone());
+        if let Some(pg) = &self.postgres {
+            pg.set_max_result_bytes(t.sqlite.max_result_bytes);
+        }
+        self.inflight = (t.max_inflight > 0).then(|| Arc::new(tokio::sync::Semaphore::new(t.max_inflight)));
+        self
+    }
+
+    // Waits for a slot under PROXYDB_MAX_INFLIGHT. Only requests that may
+    // wait on a tenant take one. tx_query, tx_execute, commit_transaction
+    // and rollback_transaction never do: they never wait on a tenant lock,
+    // and making them wait for a slot would rebuild the deadlock
+    // serve_connection describes (every slot held by requests waiting on a
+    // lock that only a starved transaction can release).
+    async fn admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let sem = self.inflight.as_ref()?;
+        if let Ok(p) = sem.clone().try_acquire_owned() {
+            return Some(p);
+        }
+        let _queued = Queued::start();
+        sem.clone().acquire_owned().await.ok()
+    }
+
     /// How long a Postgres request waits for a pooled connection before it
     /// is refused (`PROXYDB_PG_CHECKOUT_TIMEOUT_MS`; default 5 s). No effect
     /// without the Postgres engine.
@@ -275,6 +310,7 @@ impl ProxyServer {
             postgres: Some(Arc::new(PostgresEngine::new(pool.clone(), &settings)?)),
             registry: Arc::new(Registry::with_postgres(pool, data_dir, unknown)),
             tx_sessions: Arc::new(DashMap::new()),
+            inflight: None,
             caller: None,
             access: Arc::new(AccessPolicy::default()),
         };
@@ -284,6 +320,12 @@ impl ProxyServer {
             tracing::info!(recorded, "recorded existing SQLite tenants in the registry");
         }
         Ok(server)
+    }
+
+    /// Closes idle pooled Postgres connections and prunes per-tenant
+    /// bookkeeping (lean-runtime L1). Returns how many connections closed.
+    pub fn reap_idle_pg(&self, idle: Duration) -> usize {
+        self.postgres.as_ref().map_or(0, |pg| pg.reap_idle(idle))
     }
 
     /// SQLite's own allocations across every tenant connection: (now, peak).
@@ -512,6 +554,7 @@ impl DatabaseProxy for ProxyServer {
         params: Vec<ProxyValue>,
     ) -> Result<ResultSet, String> {
         let start = Instant::now();
+        let _admitted = self.admit().await;
         let result = async {
             // How the panic-isolation test makes one request panic.
             #[cfg(test)]
@@ -537,6 +580,7 @@ impl DatabaseProxy for ProxyServer {
         statements: Vec<(String, Vec<ProxyValue>)>,
     ) -> Result<BatchResult, String> {
         let start = Instant::now();
+        let _admitted = self.admit().await;
         let result = async {
             for (sql, _) in &statements {
                 self.check_limits(sql)?;
@@ -569,6 +613,7 @@ impl DatabaseProxy for ProxyServer {
         params: Vec<ProxyValue>,
     ) -> Result<ExecuteResult, String> {
         let start = Instant::now();
+        let _admitted = self.admit().await;
         let result = async {
             self.check_limits(&sql)?;
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
@@ -581,6 +626,7 @@ impl DatabaseProxy for ProxyServer {
     #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
     async fn begin_transaction(self, _ctx: context::Context, tenant_id: String) -> Result<String, String> {
         let start = Instant::now();
+        let _admitted = self.admit().await;
         let result = async {
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
             let tx = engine.begin(&t).await?;
@@ -663,6 +709,7 @@ impl DatabaseProxy for ProxyServer {
     #[tracing::instrument(skip(self, _ctx, sql), fields(tenant_id = %tenant_id))]
     async fn execute_script(self, _ctx: context::Context, tenant_id: String, sql: String) -> Result<(), String> {
         let start = Instant::now();
+        let _admitted = self.admit().await;
         let result = async {
             self.refuse_if_limited("a script")?;
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
@@ -678,6 +725,7 @@ impl DatabaseProxy for ProxyServer {
     #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
     async fn provision_tenant(self, _ctx: context::Context, tenant_id: String) -> Result<(), String> {
         let start = Instant::now();
+        let _admitted = self.admit().await;
         let result = async {
             self.refuse_if_limited("provisioning a tenant")?;
             validate_tenant_id(&tenant_id)?;
@@ -920,10 +968,43 @@ pub async fn serve_connection<T>(
         .await;
 }
 
+/// Sets SQLite's process-wide soft heap limit (`PROXYDB_SQLITE_HEAP_MB`):
+/// past it, page caches recycle their own pages instead of growing.
+///
+/// libsql configures SQLite's threading mode once, on the first database
+/// it opens, and asserts that SQLite wasn't initialised before then. Any
+/// SQLite call initialises it, this one included, so an in-memory database
+/// is opened first to let libsql do its setup.
+pub async fn set_sqlite_heap_limit(bytes: u64) -> Result<(), String> {
+    libsql::Builder::new_local(":memory:").build().await.map_err(|e| format!("{ERR_DB_BUILD}{e}"))?;
+    // SAFETY: a plain setter on SQLite's global allocator state, after libsql
+    // has initialised it.
+    unsafe {
+        libsql::ffi::sqlite3_soft_heap_limit64(bytes as i64);
+    }
+    Ok(())
+}
+
 // How big answers are (lean-runtime L0): what the result cap is chosen from
 // (D12). Bytes as `ResultSet::approx_bytes` counts them.
 fn record_result_bytes(bytes: usize) {
     metrics::histogram!("proxydb_result_bytes").record(bytes as f64);
+}
+
+// Requests waiting for a slot under PROXYDB_MAX_INFLIGHT.
+struct Queued;
+
+impl Queued {
+    fn start() -> Self {
+        metrics::gauge!("proxydb_queued_requests").increment(1.0);
+        Queued
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        metrics::gauge!("proxydb_queued_requests").decrement(1.0);
+    }
 }
 
 // Requests being served right now, across every connection.

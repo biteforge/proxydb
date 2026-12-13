@@ -18,6 +18,22 @@ use tokio_rustls::TlsAcceptor;
 // Runs forever in the background, dropping tenant entries that haven't been
 // touched within the idle window. In-flight requests are unaffected: each
 // holds its own connection-cache entry independent of this sweep.
+// Every 60 s: closes pooled Postgres connections idle longer than
+// PROXYDB_PG_IDLE_SECS, so a pool that grew in a burst shrinks again, and
+// forgets per-tenant bookkeeping for tenants not seen since (lean-runtime L1).
+fn spawn_pg_idle_reaper(server: ProxyServer, idle: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            let closed = server.reap_idle_pg(idle);
+            if closed > 0 {
+                metrics::counter!("proxydb_pg_connections_reaped_total").increment(closed as u64);
+            }
+        }
+    });
+}
+
 fn spawn_idle_eviction_sweep(server: ProxyServer, idle_timeout: Duration) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -231,14 +247,15 @@ fn access_policy() -> proxydb::AccessPolicy {
     p
 }
 
-async fn build_server() -> anyhow::Result<ProxyServer> {
-    Ok(build_engines()
+async fn build_server(tuning: &proxydb::Tuning) -> anyhow::Result<ProxyServer> {
+    Ok(build_engines(tuning)
         .await?
+        .with_tuning(tuning)
         .with_access_policy(access_policy())
         .with_pg_checkout_timeout(Duration::from_millis(env_or("PROXYDB_PG_CHECKOUT_TIMEOUT_MS", 5000u64))))
 }
 
-async fn build_engines() -> anyhow::Result<ProxyServer> {
+async fn build_engines(tuning: &proxydb::Tuning) -> anyhow::Result<ProxyServer> {
     let engines = std::env::var("PROXYDB_ENGINES").unwrap_or_else(|_| "sqlite".into());
     let names: Vec<&str> = engines.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if let Some(bad) = names.iter().find(|n| !matches!(**n, "sqlite" | "postgres")) {
@@ -251,7 +268,7 @@ async fn build_engines() -> anyhow::Result<ProxyServer> {
     let settings = proxydb::PgSettings {
         primary_url: std::env::var("PROXYDB_PG_PRIMARY_URL")
             .context("PROXYDB_PG_PRIMARY_URL must be set when PROXYDB_ENGINES names postgres")?,
-        write_pool_max: env_or("PROXYDB_PG_WRITE_POOL_MAX", 32),
+        write_pool_max: tuning.pg_write_pool_max,
         tenant_concurrency: env_or("PROXYDB_PG_TENANT_CONCURRENCY", 8),
         statement_timeout_ms: env_or("PROXYDB_PG_STATEMENT_TIMEOUT_MS", 30_000),
         // The server-side backstop for the idle-transaction sweep: a proxydb
@@ -265,7 +282,7 @@ async fn build_engines() -> anyhow::Result<ProxyServer> {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect(),
-        read_pool_max: env_or("PROXYDB_PG_READ_POOL_MAX", 32),
+        read_pool_max: tuning.pg_read_pool_max,
         max_replica_lag_ms: env_or("PROXYDB_PG_MAX_REPLICA_LAG_MS", 2000),
         replica_read_timeout_ms: env_or("PROXYDB_PG_REPLICA_READ_TIMEOUT_MS", 2000),
         read_routing: proxydb::ReadRouting::parse(
@@ -350,13 +367,15 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(?server_addr, "proxydb-server listening (mTLS required)");
 
-    let server_state = build_server().await?;
+    let tuning = proxydb::Tuning::from_env().map_err(anyhow::Error::msg)?;
+    if tuning.sqlite_heap_mb > 0 {
+        proxydb::set_sqlite_heap_limit(tuning.sqlite_heap_mb << 20).await.map_err(anyhow::Error::msg)?;
+    }
+    tracing::info!(?tuning, "limits");
+    let server_state = build_server(&tuning).await?;
+    spawn_pg_idle_reaper(server_state.clone(), tuning.pg_idle);
 
-    let idle_timeout_secs: u64 = std::env::var("PROXYDB_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1800);
-    spawn_idle_eviction_sweep(server_state.clone(), Duration::from_secs(idle_timeout_secs));
+    spawn_idle_eviction_sweep(server_state.clone(), tuning.idle_timeout);
     if let Some(dir) = std::env::var("PROXYDB_SNAPSHOT_DIR").ok().filter(|d| !d.trim().is_empty()) {
         let every = std::env::var("PROXYDB_SNAPSHOT_EVERY_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(900u64).max(60);
         tracing::info!(dir = %dir, every_secs = every, "tenant snapshots on");
@@ -393,7 +412,8 @@ async fn main() -> anyhow::Result<()> {
 
     let listen = proxydb::ListenOptions {
         handshake_timeout: Duration::from_secs(env_or("PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS", 10u64).max(1)),
-        max_handshakes: env_or("PROXYDB_MAX_HANDSHAKES", 64usize),
+        max_handshakes: tuning.max_handshakes,
+        max_frame_bytes: proxydb::frame_limit(tuning.max_frame_bytes, tuning.sqlite.max_result_bytes),
         ..proxydb::ListenOptions::default()
     };
     let serving = proxydb::serve_tls(tcp_listener, tls_acceptor, server_state.clone(), listen, {

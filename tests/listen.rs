@@ -59,10 +59,14 @@ fn make_pki() -> Pki {
 
 // A listener on a free loopback port, serving until the test ends.
 async fn listen(pki: &Pki, data: &std::path::Path, options: ListenOptions) -> u16 {
+    listen_with(pki, ProxyServer::new(data), options).await
+}
+
+async fn listen_with(pki: &Pki, server: ProxyServer, options: ListenOptions) -> u16 {
     let acceptor = proxydb::tls_acceptor(&pki.server_cert, &pki.server_key, &pki.ca).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(proxydb::serve_tls(listener, acceptor, ProxyServer::new(data), options, std::future::pending()));
+    tokio::spawn(proxydb::serve_tls(listener, acceptor, server, options, std::future::pending()));
     port
 }
 
@@ -142,4 +146,58 @@ fn clone(c: &TlsConfig) -> TlsConfig {
         server_ca_path: c.server_ca_path.clone(),
         server_name: c.server_name.clone(),
     }
+}
+
+// Lean-runtime L1: a request bigger than PROXYDB_MAX_FRAME_MB is a protocol
+// error that ends its connection, instead of an allocation of whatever size
+// its length prefix claims. Other connections carry on.
+#[tokio::test]
+async fn a_request_over_the_frame_cap_ends_its_connection_only() {
+    let pki = make_pki();
+    let data = tempfile::tempdir().unwrap();
+    let port = listen(&pki, data.path(), ListenOptions { max_frame_bytes: Some(1 << 20), ..Default::default() }).await;
+
+    let other = connect_mtls(loopback(port), &pki.client).await.unwrap();
+    let big = connect_mtls(loopback(port), &pki.client).await.unwrap();
+    let sql = format!("SELECT '{}'", "x".repeat(3 << 20));
+    let r = big.execute_query(context::current(), "tenant".into(), sql, vec![]).await;
+    assert!(r.is_err(), "a 3 MiB request over a 1 MiB cap is not served: {:?}", r.map(|x| x.is_ok()));
+
+    other
+        .execute_query(context::current(), "tenant".into(), "SELECT 1".into(), vec![])
+        .await
+        .expect("the other connection is untouched")
+        .expect("query");
+}
+
+#[test]
+fn the_frame_limit_holds_the_largest_reply_or_is_off_without_a_result_cap() {
+    assert_eq!(proxydb::frame_limit(64 << 20, 0), None);
+    assert_eq!(proxydb::frame_limit(64 << 20, 32 << 20), Some(65 << 20));
+    assert_eq!(proxydb::frame_limit(1 << 20, 1 << 20), Some(3 << 20));
+}
+
+// The largest reply the result cap allows fits the frame limit derived from
+// it, over a real connection, and the next one over the cap is refused
+// with an error, not a dropped connection.
+#[tokio::test]
+async fn a_reply_just_under_the_result_cap_fits_the_frame_limit() {
+    let pki = make_pki();
+    let data = tempfile::tempdir().unwrap();
+    let mut tuning = proxydb::Tuning::for_profile(proxydb::Profile::Standard);
+    tuning.sqlite.max_result_bytes = 2 << 20;
+    let server = ProxyServer::new(data.path()).with_tuning(&tuning);
+    let options = ListenOptions { max_frame_bytes: proxydb::frame_limit(1 << 20, 2 << 20), ..Default::default() };
+    let port = listen_with(&pki, server, options).await;
+    let client = connect_mtls(loopback(port), &pki.client).await.unwrap();
+
+    // ~1.9 MiB of text in 1 KiB rows: just under the 2 MiB cap.
+    let sql = |rows: usize| format!(
+        "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < {rows}) SELECT hex(randomblob(512)) FROM r"
+    );
+    let rs = client.execute_query(context::current(), "tenant".into(), sql(1800), vec![]).await.expect("rpc call").expect("fits");
+    assert_eq!(rs.rows.len(), 1800);
+    let err = client.execute_query(context::current(), "tenant".into(), sql(4000), vec![]).await.expect("rpc call").expect_err("over the cap");
+    assert!(err.contains("exceeds"), "{err}");
+    client.execute_query(context::current(), "tenant".into(), "SELECT 1".into(), vec![]).await.expect("connection still up").expect("query");
 }

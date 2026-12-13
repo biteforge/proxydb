@@ -449,3 +449,62 @@ async fn a_tenant_at_its_concurrency_limit_refuses_after_the_checkout_timeout() 
     h.client.execute_query(ctx(), b, "SELECT 1".into(), vec![]).await.unwrap().expect("other tenant");
     h.client.rollback_transaction(ctx(), tx).await.unwrap().expect("rollback");
 }
+
+// Lean-runtime L1: rows stream in and stop at PROXYDB_MAX_RESULT_MB.
+#[tokio::test]
+async fn a_result_over_the_cap_is_refused_on_postgres() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = fresh_database().await;
+    let mut tuning = proxydb::Tuning::for_profile(proxydb::Profile::Standard);
+    tuning.sqlite.max_result_bytes = 1 << 20;
+    let server = ProxyServer::with_postgres(dir.path(), settings(url, false), UnknownTenant::Refuse)
+        .await
+        .expect("server")
+        .with_tuning(&tuning);
+    let (ct, st) = tarpc::transport::channel::unbounded();
+    tokio::spawn(proxydb::serve_connection(server::BaseChannel::with_defaults(st), server.clone()));
+    let h = Harness { client: DatabaseProxyClient::new(client::Config::default(), ct).spawn(), server, _dir: dir };
+    let t = h.tenant("cap").await;
+    h.script(&t, "CREATE TABLE x (v integer)").await;
+
+    let small = "SELECT g, repeat('x', 1000) FROM generate_series(1, 200) g";
+    let rs = h.client.execute_query(ctx(), t.clone(), small.into(), vec![]).await.unwrap().expect("200 KB fits");
+    assert_eq!(rs.rows.len(), 200);
+
+    let big = "SELECT g, repeat('x', 1000) FROM generate_series(1, 20000) g";
+    let err = h.client.execute_query(ctx(), t.clone(), big.into(), vec![]).await.unwrap().expect_err("20 MB does not");
+    assert!(err.starts_with(proxydb::ERR_SQL) && err.contains("exceeds the 1 MiB limit"), "{err}");
+
+    // Inside a transaction: that statement fails, the transaction goes on.
+    let tx = h.client.begin_transaction(ctx(), t.clone()).await.unwrap().unwrap();
+    h.client.tx_execute(ctx(), tx.clone(), "INSERT INTO x VALUES (1)".into(), vec![]).await.unwrap().unwrap();
+    let err = h.client.tx_query(ctx(), tx.clone(), big.into(), vec![]).await.unwrap().expect_err("too big");
+    assert!(err.contains("exceeds"), "{err}");
+    h.client.commit_transaction(ctx(), tx).await.unwrap().expect("commit after a refused read");
+    let n = h.client.execute_query(ctx(), t, "SELECT count(*) FROM x".into(), vec![]).await.unwrap().unwrap();
+    assert_eq!(n.rows[0][0], ProxyValue::Integer(1));
+}
+
+// Lean-runtime L1: a pool that grew in a burst shrinks once its
+// connections sit idle.
+#[tokio::test]
+async fn idle_pooled_connections_are_closed() {
+    let h = harness().await;
+    let t = h.tenant("reap").await;
+    let calls: Vec<_> = (0..4)
+        .map(|_| {
+            let c = h.client.clone();
+            let t = t.clone();
+            tokio::spawn(async move { c.execute_query(ctx(), t, "SELECT 1 FROM pg_sleep(0.2)".into(), vec![]).await })
+        })
+        .collect();
+    for c in calls {
+        c.await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(h.server.reap_idle_pg(Duration::from_secs(600)), 0, "nothing is idle that long");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let closed = h.server.reap_idle_pg(Duration::from_millis(10));
+    assert!(closed >= 4, "the burst's connections close: {closed}");
+    // And the pool opens new ones when asked.
+    h.client.execute_query(ctx(), t, "SELECT 1".into(), vec![]).await.unwrap().expect("query after reaping");
+}

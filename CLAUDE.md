@@ -87,12 +87,21 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | Var | Default | |
 |---|---|---|
 | `PROXYDB_TLS_CERT`, `PROXYDB_TLS_KEY`, `PROXYDB_TLS_CLIENT_CA` | — (required) | mTLS; `docs/cert.md` generates a local set |
-| `PROXYDB_IDLE_TIMEOUT_SECS` | 1800 | idle SQLite connections are evicted |
+| `PROXYDB_IDLE_TIMEOUT_SECS` | 1800 (`small` 300) | idle SQLite connections are evicted |
 | `PROXYDB_TX_TIMEOUT_SECS` | 30 | an interactive transaction idle this long is rolled back |
 | `PROXYDB_METRICS_ADDR` | `0.0.0.0:9090` | Prometheus `/metrics` and health |
 | `PROXYDB_ENGINES` | `sqlite` | `sqlite`, `postgres`, or both; the Postgres variables are in `docs/plan/postgres.md` §3 |
 | `PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS` | 10 | a connection that hasn't finished its TLS handshake by then is closed |
 | `PROXYDB_MAX_HANDSHAKES` | 64 | TLS handshakes in progress at once |
+| `PROXYDB_PROFILE` | `standard` | `small` sets the lean defaults below (docs/plan/lean-runtime.md §8); each variable still overrides it |
+| `PROXYDB_SQLITE_CACHE_KB` | 20000 (`small` 2000) | page cache per tenant connection |
+| `PROXYDB_SQLITE_MAX_OPEN` | 512 (`small` 32) | tenants kept open; past it the least recently used idle one is closed |
+| `PROXYDB_SQLITE_HEAP_MB` | 0 (`small` 48) | process-wide soft ceiling on SQLite's memory |
+| `PROXYDB_SQLITE_TEMP_STORE` | `memory` (`small` `file`) | where sorts and temporary indexes go |
+| `PROXYDB_MAX_RESULT_MB` | 0 = none (`small` 32) | a bigger result is refused with `ERR_SQL`; counts a batch's results together. Also sets the frame limit |
+| `PROXYDB_MAX_FRAME_MB` | 64 | the largest request, when a result cap is set (one limit covers both directions, so it is at least 2 × the result cap + 1 MiB) |
+| `PROXYDB_MAX_INFLIGHT` | 1024 (`small` 64) | requests that may wait on a tenant at once; tx_query/tx_execute/commit/rollback never wait for a slot |
+| `PROXYDB_PG_IDLE_SECS` | 300 (`small` 60) | pooled Postgres connections idle longer are closed |
 | `PROXYDB_PG_CHECKOUT_TIMEOUT_MS` | 5000 | how long a Postgres request waits for its tenant permit and a pooled connection, then fails with `ERR_DB_CONNECT` |
 | `PROXYDB_SHUTDOWN_GRACE_SECS` | 10 | after SIGTERM, how long connected clients may keep using their channels before they are closed |
 | `PROXYDB_REQUIRE_PGVECTOR` | off | `1`: the Postgres engine refuses to boot without pgvector. Boot always creates it in `proxydb_fn` when the image carries it (`pgvector/pgvector:pg17`). Switch on in every environment before works-core's migration 0161 ships (works-core `docs/plan/native-agents.md` §8.2) |

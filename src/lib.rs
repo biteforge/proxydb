@@ -373,9 +373,13 @@ pub use server::{caller_identity, serve_connection, AccessPolicy, ProxyServer};
 #[cfg(feature = "server")]
 pub use server::limits::WriteLimits;
 #[cfg(feature = "server")]
-pub use server::listen::{serve_tls, tls_acceptor, ListenOptions};
+pub use server::listen::{frame_limit, serve_tls, tls_acceptor, ListenOptions};
 #[cfg(feature = "server")]
 pub use util::process_rss_bytes;
+#[cfg(feature = "server")]
+pub use server::tuning::{Profile, SqliteOptions, Tuning};
+#[cfg(feature = "server")]
+pub use server::set_sqlite_heap_limit;
 
 #[cfg(test)]
 mod tests {
