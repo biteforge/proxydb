@@ -286,6 +286,12 @@ impl ProxyServer {
         Ok(server)
     }
 
+    /// SQLite's own allocations across every tenant connection: (now, peak).
+    pub fn sqlite_memory_bytes(&self) -> (i64, i64) {
+        // SAFETY: plain reads of SQLite's global allocation counters.
+        unsafe { (libsql::ffi::sqlite3_memory_used(), libsql::ffi::sqlite3_memory_highwater(0)) }
+    }
+
     pub fn cached_tenant_count(&self) -> usize {
         self.sqlite.cached_tenant_count()
     }
@@ -517,6 +523,9 @@ impl DatabaseProxy for ProxyServer {
             engine.query(&t, &sql, &params).await
         }
         .await;
+        if let Ok(rs) = &result {
+            record_result_bytes(rs.approx_bytes());
+        }
         Self::finish_request("execute_query", result, start.elapsed())
     }
 
@@ -545,6 +554,9 @@ impl DatabaseProxy for ProxyServer {
             engine.batch(&t, &statements).await
         }
         .await;
+        if let Ok(b) = &result {
+            record_result_bytes(b.results.iter().map(ResultSet::approx_bytes).sum());
+        }
         Self::finish_request("execute_batch", result, start.elapsed())
     }
 
@@ -605,6 +617,9 @@ impl DatabaseProxy for ProxyServer {
             Ok(result)
         }
         .await;
+        if let Ok(rs) = &result {
+            record_result_bytes(rs.approx_bytes());
+        }
         Self::finish_request("tx_query", result, start.elapsed())
     }
 
@@ -893,6 +908,7 @@ pub async fn serve_connection<T>(
     channel
         .execute(server.serve())
         .for_each_concurrent(None, |request| async move {
+            let _inflight = InFlight::start();
             let mut task = AbortOnDrop(tokio::spawn(request));
             if let Err(e) = (&mut task.0).await {
                 if e.is_panic() {
@@ -902,6 +918,28 @@ pub async fn serve_connection<T>(
             }
         })
         .await;
+}
+
+// How big answers are (lean-runtime L0): what the result cap is chosen from
+// (D12). Bytes as `ResultSet::approx_bytes` counts them.
+fn record_result_bytes(bytes: usize) {
+    metrics::histogram!("proxydb_result_bytes").record(bytes as f64);
+}
+
+// Requests being served right now, across every connection.
+struct InFlight;
+
+impl InFlight {
+    fn start() -> Self {
+        metrics::gauge!("proxydb_inflight_requests").increment(1.0);
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        metrics::gauge!("proxydb_inflight_requests").decrement(1.0);
+    }
 }
 
 // A spawned request outlives the future that awaits it unless it is

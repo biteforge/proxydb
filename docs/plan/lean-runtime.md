@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -209,16 +209,27 @@ checkout timeouts). Default suite, client-only build, and every
 
 ### L0: measure first (nothing changes for callers)
 
-- [ ] Gauges on `/metrics`: `process_resident_memory_bytes` (from
+- [x] Gauges on `/metrics`: `process_resident_memory_bytes` (from
       `/proc/self/statm`, 0 elsewhere), `proxydb_sqlite_memory_bytes`
       (`sqlite3_memory_used` via `libsql-ffi`), `proxydb_sqlite_connections{role}`,
       `proxydb_inflight_requests`, `proxydb_queued_requests`.
-- [ ] Load scenario in `sample/client/` (`proxydb-client bench`): N tenant
+- [x] Load scenario in `sample/client/` (`proxydb-client bench`): N tenant
       files, A active, a read/write mix, concurrency C, one oversized result.
       Prints throughput and p50/p99.
-- [ ] `docs/bench.md`: run the image under OrbStack with `--memory 128m --cpus 0.5`
+- [x] `docs/bench.md`: run the image under OrbStack with `--memory 128m --cpus 0.5`
       and read `memory.peak` from the cgroup. Record the **baseline**
       (today's master) in this file before L1 lands.
+
+Done 2026-12-14. The meters are `process_resident_memory_bytes`,
+`proxydb_sqlite_memory_bytes` and `proxydb_sqlite_memory_highwater_bytes`
+(set at scrape time), `proxydb_inflight_requests`, and the
+`proxydb_result_bytes` histogram. `proxydb_sqlite_connections{role}` waits
+for L4 (`proxydb_cached_connections` counts them until then), and
+`proxydb_queued_requests` for L1's semaphore. The bench is
+`sample/bench/bench.rs` plus `sample/bench/run.sh`, and the results are in
+`docs/bench.md`.
+**Baseline:** OOM-killed at 128 MiB while seeding 100 tenants. With 1 GiB
+it peaks at 557 MiB, with reads at p99 104 ms against a 50 ms target.
 
 ### L1: bound the memory
 

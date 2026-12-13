@@ -117,6 +117,28 @@ pub struct ResultSet {
     pub rows: Vec<Vec<ProxyValue>>,
 }
 
+impl ResultSet {
+    /// Roughly how many bytes the rows take in memory: the payload of each
+    /// value plus a fixed cost per value. For metrics and limits, not exact.
+    pub fn approx_bytes(&self) -> usize {
+        let names: usize = self.columns.iter().map(String::len).sum();
+        let cells: usize = self.rows.iter().flatten().map(ProxyValue::approx_bytes).sum();
+        names + cells
+    }
+}
+
+impl ProxyValue {
+    /// Payload bytes plus the enum's own size.
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<ProxyValue>()
+            + match self {
+                ProxyValue::Text(s) | ProxyValue::Decimal(s) => s.len(),
+                ProxyValue::Blob(b) => b.len(),
+                _ => 0,
+            }
+    }
+}
+
 // One entry per statement submitted to execute_batch, in order.
 // Only populated when the whole batch commits successfully.
 #[derive(Serialize, Deserialize, Debug)]
@@ -352,6 +374,8 @@ pub use server::{caller_identity, serve_connection, AccessPolicy, ProxyServer};
 pub use server::limits::WriteLimits;
 #[cfg(feature = "server")]
 pub use server::listen::{serve_tls, tls_acceptor, ListenOptions};
+#[cfg(feature = "server")]
+pub use util::process_rss_bytes;
 
 #[cfg(test)]
 mod tests {
@@ -381,5 +405,20 @@ mod tests {
     fn rejects_too_long() {
         let long = "a".repeat(MAX_TENANT_ID_LEN + 1);
         assert!(validate_tenant_id(&long).is_err());
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn a_result_counts_its_payload_and_a_fixed_cost_per_value() {
+        let cell = std::mem::size_of::<ProxyValue>();
+        let rs = ResultSet {
+            columns: vec!["id".into(), "name".into()],
+            rows: vec![vec![ProxyValue::Integer(1), ProxyValue::Text("abcde".into())], vec![ProxyValue::Null, ProxyValue::Blob(vec![0; 10])]],
+        };
+        assert_eq!(rs.approx_bytes(), 6 + 4 * cell + 5 + 10);
     }
 }
