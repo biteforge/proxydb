@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14. Nothing below is built except §0.
+Status: plan, 2026-12-14. Nothing below is built except §0. Phase R (§2a) comes before L0.
 
 ## Context
 
@@ -71,6 +71,21 @@ were hidden until now. Those failures are real bugs, not regressions.
 | Release profile | no `[profile.release]` | default codegen-units 16, no LTO |
 | Per-request spans | `#[tracing::instrument]` at INFO | a span allocation plus field formatting per RPC (measure first) |
 
+## 2a. Peaks and failed commits: what else turned up
+
+These came from tracing how proxydb behaves under peak traffic and when a
+COMMIT fails. None of them is about size, but each one decides whether a
+small node survives a bad minute, so they come first (phase **R**).
+
+| Finding | Where | What it does |
+|---|---|---|
+| **TLS handshakes run one at a time, with no timeout** | `main.rs`: a sequential `.then(acceptor.accept)` on the accept stream | one slow or silent client (TCP open, no ClientHello) blocks every new connection behind it. Matters most after a restart, when every service redials at once |
+| **A panic in one request ends the process** | `serve_connection` runs request futures inline (`for_each_concurrent`), and `main` awaits them inside its own `select!`. Nothing is spawned, so nothing catches the unwind | any panic in request code takes proxydb down for every tenant |
+| **A failed COMMIT, then a failed ROLLBACK, panics (SQLite)** | libsql 0.9.30 `local/transaction.rs`: a dropped transaction that is not in autocommit runs `do_rollback().unwrap()` | normally this is what cleans up a failed commit. Tested: a deferred foreign key failing at COMMIT leaves the tenant clean, and the `tx_id` is gone. But if that ROLLBACK also fails (disk full, I/O error), it panics, and by the row above the process ends |
+| **No timeout on a Postgres pool checkout** | `postgres.rs` `checkout`: `pool.get()` with no `Timeouts` | when the pool is exhausted, a request waits until the caller's tarpc deadline (10 s by default) and fails with a deadline error, not with an `ERR_*` from proxydb |
+| **A commit whose connection dies has an unknown outcome** | both engines' `commit`, and the client↔proxydb link | the caller gets `ERR_TX_COMMIT` or `Shutdown`, but the commit may have gone through. The client never resends a commit, which is correct, but nothing lets the caller find out what happened |
+| **CLAUDE.md is out of date** | "A libsql `Transaction` does not roll back on drop" | with libsql 0.9.30 local connections it does, through that `unwrap`. Explicit commit/rollback is still the rule, because it is what avoids the panic |
+
 ## 3. Decisions (proposed; confirm or change)
 
 - **D1. Budgets.** The targets in the table above.
@@ -95,6 +110,48 @@ Each phase merges on its own with `cargo test` green and the client-only
 build checked (`cargo check --lib --no-default-features`). Wire-contract
 rules stay as in CLAUDE.md: methods and `ProxyValue` variants are appended
 only, and no `ERR_*` text changes.
+
+### R: robustness first (small, no contract change)
+
+- [ ] **Concurrent, bounded TLS handshakes.** Each accepted socket does its
+      handshake in its own task, under `PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS`
+      (default 10), with at most `PROXYDB_MAX_HANDSHAKES` (default 64,
+      `small` 16) in flight. A socket that times out is closed and counted
+      (`proxydb_tls_handshake_failures_total{reason}`). Test: a raw TCP
+      connection that never speaks TLS doesn't stop a second, real client
+      from connecting and querying.
+- [ ] **A panic fails one request, not the process.** `serve_connection`
+      runs each request future in `tokio::spawn` and awaits the
+      `JoinHandle` inside `for_each_concurrent`, so graceful shutdown still
+      drains every request. tarpc checks the deadline inside the request
+      future, so that behaviour moves into the task with it. A panicked
+      request sends no response: its caller hits the deadline, and
+      `proxydb_request_panics_total` counts it. Test: a `#[cfg(test)]` hook
+      panics inside one request, and the next request on the same channel
+      succeeds.
+- [ ] **SQLite never relies on libsql's drop to roll back.** On a failed
+      COMMIT (interactive or batch): if `conn.is_autocommit()` is false,
+      send ROLLBACK ourselves. If that fails, **evict the connection** (as
+      `abort_batch` already does) and stop the tenant's lock being reused
+      on a connection that might still hold a transaction. The aim is that
+      libsql's `Drop` only ever sees autocommit and does nothing. The panic
+      isolation above is the backstop if it doesn't. Test: the deferred
+      foreign key case (COMMIT fails, tenant clean, `tx_id` gone,
+      `ERR_TX_COMMIT` keeps SQLite's reason), plus a `#[cfg(test)]` hook
+      that makes the ROLLBACK fail: the tenant gets a fresh connection, and
+      the process stays up.
+- [ ] **Postgres checkout timeout.** `PROXYDB_PG_CHECKOUT_TIMEOUT_MS`
+      (default 5000) on `pool.get()` and on the tenant permit. When it
+      expires, the request fails with
+      `ERR_DB_CONNECT connection pool busy (32 in use)`, an existing prefix
+      (D3). Before choosing the text, check how works-core classifies
+      `ERR_DB_CONNECT` (retry or fail).
+- [ ] **State the commit-outcome rule.** In CLAUDE.md and on
+      `client::Tx::commit`: a commit that errors with `ERR_TX_COMMIT` or a
+      transport error may have been applied, so never resend it; read
+      something back to find out. Q5 asks whether proxydb should answer
+      that question itself.
+- [ ] Fix the CLAUDE.md line on libsql's drop behaviour (table above).
 
 ### L0: measure first (nothing changes for callers)
 
@@ -288,6 +345,9 @@ works-admin's move UI. **Decide whether it's needed before starting it.**
 | Var | `standard` | `small` | Phase |
 |---|---|---|---|
 | `PROXYDB_PROFILE` | `standard` | `small` | L1 |
+| `PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS` | 10 | 10 | R |
+| `PROXYDB_MAX_HANDSHAKES` | 64 | 16 | R |
+| `PROXYDB_PG_CHECKOUT_TIMEOUT_MS` | 5000 | 5000 | R |
 | `PROXYDB_SQLITE_CACHE_KB` | 20000 | 2000 | L1 |
 | `PROXYDB_SQLITE_HEAP_MB` | 0 (off) | 48 | L1 |
 | `PROXYDB_SQLITE_MAX_OPEN` | 512 | 32 | L1 |
@@ -320,6 +380,15 @@ works-admin's move UI. **Decide whether it's needed before starting it.**
 - **`spawn_blocking` adds a thread hop to every call**, a few µs. On the
   `standard` profile it's a cost; it's paid for by not stalling the
   runtime. The L0 bench decides.
+- **Spawning each request changes where a panic lands.** Today a panic
+  stops everything, loudly. Afterwards it fails one call, quietly. That is
+  why the counter exists; alert on it rather than letting it hide a real
+  bug.
+- **A checkout timeout turns slowness into errors.** 5 s is shorter than
+  the caller's 10 s deadline, so works-core sees a proxydb error it can
+  classify instead of a bare deadline. Check works-core's retry behaviour
+  on `ERR_DB_CONNECT` before choosing the number, or a busy pool turns into
+  a retry storm.
 - **Consumer bumps.** L1's frame cap, L5, and the §0 fix reach nobody until
   works-server, works-consumer, works-agent, works-admin, works-payment,
   works-auction, works-storefront and works-core all move to the same `rev`.
@@ -339,3 +408,10 @@ works-admin's move UI. **Decide whether it's needed before starting it.**
   limit set it?
 - **Q4.** Should a sqlite-only build (Cargo feature `postgres` off) ship as
   a separate, smaller image for self-hosted nodes that never run Postgres?
+- **Q5.** Should a commit with an unknown outcome become checkable? The
+  caller passes a key with `commit_transaction`; proxydb writes it to a
+  `_proxydb_commits` table inside the same transaction; and a new method,
+  appended to the trait, `commit_status(tenant, key)`, says whether it
+  landed. It costs one row per commit, a pruning sweep, and a contract
+  addition that every consumer has to adopt. Without it, callers keep
+  reading back business rows to find out, as they do today.
