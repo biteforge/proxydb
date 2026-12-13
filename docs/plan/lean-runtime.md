@@ -1,0 +1,341 @@
+# proxydb: a lean runtime, and more than one connection per database
+
+Status: plan, 2026-12-14. Nothing below is built except §0.
+
+## Context
+
+proxydb has to run on a small node: a self-hosted works-n0 box, a
+half-vCPU cloud container, beside works-server on one VM. Today it sizes
+itself for a big host and **nothing bounds its memory**. Meanwhile each
+SQLite tenant has **exactly one connection**, so one tenant's reads queue
+behind its own writes, and behind any interactive transaction for up to
+`PROXYDB_TX_TIMEOUT_SECS`.
+
+This plan has two goals:
+
+1. **Small.** proxydb runs within a fixed memory and CPU budget that you
+   set, holds that budget under bursts and large results, and refuses work
+   it can't fit instead of being OOM-killed.
+2. **Multi-connection.** A database can have more than one connection:
+   readers beside the writer on a SQLite tenant (§5), more than one channel
+   from a client (§6), and, if we decide to, more than one Postgres
+   cluster (§7).
+
+### What "small" means (proposed targets, D1)
+
+| Profile | Limit | Load it must hold |
+|---|---|---|
+| `small` | 0.5 vCPU, **128 MiB** cgroup limit | 100 tenant files, 30 active at once, 200 req/s mixed (80 % reads), read p99 < 50 ms; a 200 MB result is refused, not an OOM |
+| stretch | 0.25 vCPU, 64 MiB | the same at 100 req/s |
+| `standard` | today's host | no regression against the L0 baseline |
+
+The idle stack today: `proxydb-server` 4.4 MiB RSS with 3 cached tenants.
+At idle the problem is invisible. It shows up when tenants are active and
+under bursts.
+
+## 0. Found while reading: step-time errors were swallowed (fixed)
+
+`collect_result_set` looped on `while let Ok(Some(row))`. libsql runs a
+statement on its first `next()`, so a UNIQUE violation, a trigger `RAISE`
+or a runtime error ended the loop as an **empty success**: a failed
+`INSERT … RETURNING` returned `Ok([])`, and `execute_batch` committed the
+statements around the failed one. Fixed in **#7 (`3ec09f6`)** with two
+regression tests. Consumers get the fix only after they bump their `rev`
+(a `L1` follow-up, below). Their own suites may then show failures that
+were hidden until now. Those failures are real bugs, not regressions.
+
+## 1. Where the memory goes today
+
+| What | Where | Bound today |
+|---|---|---|
+| SQLite page cache: **20 MB per open tenant** | `engine/sqlite.rs` `PRAGMA cache_size = -20000` | none. Every tenant touched in the last 30 min (`PROXYDB_IDLE_TIMEOUT_SECS`) stays open; 25 tenants ≈ 500 MB ceiling |
+| `temp_store = MEMORY` | same | none: a large `ORDER BY`/`GROUP BY` or a temp index sorts in RAM |
+| Result sets, materialized whole | `collect_result_set`, `postgres.rs` `result_set` | none. `Vec<Vec<ProxyValue>>`, then a full bincode copy for the frame: ~2–3× the rows at peak |
+| Inbound frames | `main.rs` `max_frame_length(usize::MAX)`, same in `client.rs` | none. A corrupt or hostile length prefix allocates that much |
+| In-flight requests | `serve_connection` `for_each_concurrent(None)` × 500 channels | none. A burst queues every decoded request in memory, each waiting on a tenant mutex |
+| Postgres pools | `PROXYDB_PG_WRITE_POOL_MAX` 32, `READ_POOL_MAX` 32 per replica | count only. No idle reaping, so a pool that grew in a burst never shrinks |
+| Prepared statements per PG connection | `prepare_cached` | unbounded (the plans live in the Postgres backends: that's Postgres memory, not ours) |
+| `tenant_permits`, `Fences` | `postgres.rs` DashMaps | grow by one small entry per tenant, never pruned |
+| Allocator | musl's malloc (`rust:alpine` builder, static) | fragments under multi-threaded churn, and RSS rarely falls back |
+
+## 2. Where the CPU goes today
+
+| What | Where | Note |
+|---|---|---|
+| **SQLite runs on the async workers** | libsql 0.9.30 `local/impls.rs`: `async fn query` calls the C API inline, with no `spawn_blocking` | a slow tenant query stalls a tokio worker. On 1 vCPU that is *the* worker: TLS, timers and every other tenant wait |
+| SQL parsed on every call | `conn.query(sql, …)`, no statement cache on SQLite | works-core sends the same few hundred statements over and over |
+| Six round trips per tenant open | six `apply_pragma` calls | an open costs little, until a small cache size makes reopening frequent (L1) |
+| Registry lookup per request, mixed mode | `registry.rs` `resolve`: a file-backed tenant with no row is **not cached**, so every request costs a Postgres query plus a `stat` | only when `PROXYDB_ENGINES` names postgres |
+| Replica poller every 25 ms | `poll_replicas` | (1 + replicas) queries × 40/s, forever |
+| malloc under contention | musl | the biggest win per line of code changed for Rust services on alpine |
+| Release profile | no `[profile.release]` | default codegen-units 16, no LTO |
+| Per-request spans | `#[tracing::instrument]` at INFO | a span allocation plus field formatting per RPC (measure first) |
+
+## 3. Decisions (proposed; confirm or change)
+
+- **D1. Budgets.** The targets in the table above.
+- **D2. Profiles, not a hundred knobs.** `PROXYDB_PROFILE=small|standard`
+  (default `standard`, which keeps today's behaviour) sets the defaults in
+  §8. Every individual variable still overrides its profile.
+- **D3. Refuse rather than die.** A result over the cap, a frame over the
+  cap, or a full queue is an error under an **existing** prefix (`ERR_SQL`,
+  `ERR_VALIDATION`) with a plain sentence. No new `ERR_*` prefix, so
+  works-core's error classification stays as it is.
+- **D4. Keep libsql for now.** The other choice is `rusqlite` (bundled
+  SQLite): a sync API that suits `spawn_blocking`, and `prepare_cached`
+  built in. That swap is its own decision (open question Q2). L3 works
+  with either.
+- **D5. Readers are opt-in per profile until they're proven.** `standard`
+  starts with `PROXYDB_SQLITE_READERS=0` (today's single connection) and
+  flips to 2 after a soak.
+
+## 4. Phases
+
+Each phase merges on its own with `cargo test` green and the client-only
+build checked (`cargo check --lib --no-default-features`). Wire-contract
+rules stay as in CLAUDE.md: methods and `ProxyValue` variants are appended
+only, and no `ERR_*` text changes.
+
+### L0: measure first (nothing changes for callers)
+
+- [ ] Gauges on `/metrics`: `process_resident_memory_bytes` (from
+      `/proc/self/statm`, 0 elsewhere), `proxydb_sqlite_memory_bytes`
+      (`sqlite3_memory_used` via `libsql-ffi`), `proxydb_sqlite_connections{role}`,
+      `proxydb_inflight_requests`, `proxydb_queued_requests`.
+- [ ] Load scenario in `sample/client/` (`proxydb-client bench`): N tenant
+      files, A active, a read/write mix, concurrency C, one oversized result.
+      Prints throughput and p50/p99.
+- [ ] `docs/bench.md`: run the image under OrbStack with `--memory 128m --cpus 0.5`
+      and read `memory.peak` from the cgroup. Record the **baseline**
+      (today's master) in this file before L1 lands.
+
+### L1: bound the memory
+
+- [ ] `PROXYDB_SQLITE_CACHE_KB` replaces the hardcoded 20 MB (`standard`
+      20000, `small` 2000).
+- [ ] **A process-wide SQLite ceiling**: `sqlite3_soft_heap_limit64`
+      (`PROXYDB_SQLITE_HEAP_MB`, `small` 48). Page caches shrink to stay
+      under it, instead of every tenant keeping its own 20 MB. First verify
+      that libsql-ffi exposes the call and that the bundled build honours it.
+- [ ] **A cap on open connections, oldest closed first**:
+      `PROXYDB_SQLITE_MAX_OPEN` (`small` 32). When the cap is reached, the
+      least recently used idle tenant is evicted. A tenant that is in use
+      (its mutex is held, or a transaction is open) is never evicted. The
+      30-minute idle sweep stays, and `small` shortens it to 300 s.
+- [ ] Tenant open sends its PRAGMAs in one `execute_batch`.
+- [ ] `small`: `temp_store = DEFAULT` (sorts spill to files; point
+      `SQLITE_TMPDIR` at a directory on the data volume and check that uid
+      999 can write it in the distroless image). Check this against `docs/plan/postgres.md`'s read paths.
+- [ ] **Result cap**: `PROXYDB_MAX_RESULT_MB` (`standard` 256, `small` 32).
+      Bytes are counted while the result is collected (both engines), and
+      collection stops with
+      `ERR_SQL result exceeds 32 MiB; page it with LIMIT/OFFSET`. In a
+      batch, the batch rolls back.
+- [ ] **Frame cap**: inbound `max_frame_length` set to
+      `PROXYDB_MAX_FRAME_MB` (default 64, which is above the largest
+      works-core migration script; check that first). `client.rs` gets the
+      same cap (consumer `rev` bump).
+- [ ] **In-flight cap**: `PROXYDB_MAX_INFLIGHT` (`standard` 1024, `small`
+      64), a global semaphore acquired before a request touches an engine.
+      **`tx_query`, `tx_execute`, `commit_transaction` and
+      `rollback_transaction` bypass it.** They never take a tenant lock,
+      and if they had to wait for a permit we would rebuild the deadlock
+      `serve_connection`'s comment describes: every permit held by requests
+      waiting on a lock that only a starved transaction can release. A test
+      fills the permits behind an open transaction and then commits it.
+- [ ] Postgres pools: an idle reaper (deadpool `retain` on a 60 s tick drops
+      connections idle for more than `PROXYDB_PG_IDLE_SECS`). `small` pool
+      maxima are 8 for writes and 4 for reads. Prune `tenant_permits` and
+      `Fences` entries on the same tick.
+- [ ] `PROXYDB_PROFILE` (D2) and the §8 table in CLAUDE.md.
+- [ ] Consumers: bump the `rev` everywhere (the CLAUDE.md table, kept
+      identical), which also ships §0.
+
+### L2: cheaper CPU per request
+
+- [ ] **mimalloc** as the global allocator (it builds static on musl). Bench
+      it against musl and jemalloc in L0's harness, and keep whichever is
+      lower on CPU *and* on `memory.peak`.
+- [ ] `[profile.release]`: `lto = "fat"`, `codegen-units = 1`. Keep
+      `panic` as unwind: a panicking request must not take the process down.
+- [ ] Registry: cache "no row, file-backed" answers too, and invalidate in
+      `provision`, at the end of an engine move, and in `evict`. Every
+      writer of the registry is this process, so local invalidation is
+      enough.
+- [ ] `PROXYDB_PG_REPLICA_POLL_MS` (`standard` 25, `small` 200). A slower
+      poll means more fenced reads fall back to the primary; it never
+      returns a stale read.
+- [ ] RPC spans at `debug` level (or `skip_all`) if L0 shows they cost.
+- [ ] `PROXYDB_WORKER_THREADS` (default: `available_parallelism`, which
+      respects cgroup quotas). `max_blocking_threads` comes from L3's
+      connection cap instead of tokio's default of 512.
+
+### L3: SQLite off the async workers
+
+- [ ] Every SQLite call (open, query/execute/batch/script, the tx steps,
+      snapshot `VACUUM INTO`, checkpoints) runs in `spawn_blocking`. The
+      whole statement runs inside the closure, including collecting its
+      rows, so nothing crosses the thread boundary but the `ResultSet`.
+      libsql's local futures finish without ever yielding, so
+      `futures::executor::block_on` inside the closure is cheap. With
+      `rusqlite` (Q2) the closure is plain sync code.
+- [ ] The blocking pool is bounded: `max_blocking_threads` =
+      `PROXYDB_SQLITE_MAX_OPEN` + 4. One connection is used by only one
+      thread at a time anyway (the tenant mutex), so more threads than
+      connections buy nothing.
+- [ ] A per-connection statement cache (an LRU of `PROXYDB_SQLITE_STMT_CACHE`,
+      default 64, `small` 32), dropped when the connection is. Schema
+      changes (`execute_script`) clear that tenant's cache.
+- [ ] Test: a deliberately slow tenant query (a recursive CTE) doesn't hold
+      up another tenant's requests on a `worker_threads = 1` runtime.
+
+### L4: readers beside the writer (multi-connection SQLite, §5)
+
+- [ ] As designed in §5, behind `PROXYDB_SQLITE_READERS` (D5).
+
+### L5: more than one channel per client (§6)
+
+- [ ] As designed in §6. Client library only; consumers bump their `rev`.
+
+### L6: several Postgres clusters (only if Q1 says yes, §7)
+
+## 5. Multi-connection SQLite: readers beside the writer
+
+**Today.** One `Connection` per tenant behind a `tokio::Mutex`. WAL mode is
+already on, but proxydb can't use it: a read waits for any write on the
+tenant, and for an entire interactive transaction.
+
+**Proposed.** Each tenant has:
+
+- **one writer**, exactly as today. `execute`, `execute_batch`,
+  `execute_script` and `begin_transaction` use it, and an interactive
+  transaction holds it for its life. The single-writer guarantee that
+  works-core's numbering and ledger hash chain rely on is unchanged.
+- **up to R readers**, opened lazily, each with `PRAGMA query_only = ON`
+  and a smaller cache (`PROXYDB_SQLITE_READER_CACHE_KB`, `small` 512).
+  `execute_query` goes to a reader when `translate::reads_only(sql)` says
+  it reads (the same test the maintenance check and Postgres's
+  `BEGIN READ ONLY` route already use). If the reader refuses the
+  statement (`query_only` caught a write, as with
+  `WITH … INSERT … RETURNING`), it runs again on the writer. This is the
+  same pattern the Postgres engine uses with `READ ONLY`.
+
+**Consistency.** A write RPC returns only after its COMMIT, and a WAL reader
+that starts a statement after a commit sees that commit. So a caller that
+writes and then reads sees its own write, with no fence needed (unlike a
+Postgres replica). Reads inside an interactive transaction are `tx_query`,
+which runs on the transaction's own writer connection and sees its
+uncommitted rows, as today.
+
+**What it costs.** Each connection carries its own page cache: shared-cache
+mode is deprecated, and we don't use it. R = 2 on `small` adds roughly
+1 MB per active tenant. The OS page cache serves the hot pages to every
+connection, so a small per-connection cache doesn't mean cold reads. The
+L1 open-connection cap counts readers, and readers are closed first.
+Readers give parallelism only once L3 has moved SQLite onto blocking
+threads; that's why L3 comes first.
+
+**Checks.** A long interactive transaction no longer blocks another
+caller's reads of that tenant (a test with a timeout). WAL checkpoints
+still run: a reader that holds a snapshot open can stop a checkpoint from
+truncating the WAL, and readers are released after each statement, never
+held between RPCs. A `VACUUM INTO` snapshot uses a reader.
+
+## 6. More than one channel per client
+
+Today `client::Connection` is one TLS stream per service. Every call that
+works-server makes shares that one stream's encode, decode and decrypt
+task, and one large result delays every call queued behind it
+(head-of-line blocking).
+
+- `Connection::connect_pool(addr, tls, k)` dials `k` channels (default 1,
+  so behaviour is unchanged) and each call takes the least-busy channel.
+  Each channel is supervised and redialled on its own (today's
+  `supervise`), and one channel going down never fails the calls on the
+  others.
+- An interactive transaction may move between channels: `tx_id` lives in
+  the server's global `tx_sessions`, not in a channel, and a caller awaits
+  each step before sending the next. A test commits on a different channel
+  than the one that began the transaction.
+- The read-retry rule stays as it is: reads are sent again once, and
+  `execute`/`execute_script`/`begin` never are.
+- This matters on multi-core hosts. On `small`, k stays 1: one more TLS
+  session costs buffers and buys no parallelism on half a core.
+
+## 7. Several Postgres clusters (optional, Q1)
+
+Today: one `PROXYDB_PG_PRIMARY_URL` plus its replicas. For more tenants
+than one primary can hold, or to place a tenant near its region:
+
+- `PROXYDB_PG_CLUSTERS="main=postgres://…|replicas=…;b=postgres://…"`. The
+  registry (`proxydb.tenants`) gains `cluster text NOT NULL DEFAULT 'main'`
+  and stays on `main`.
+- Each cluster gets its own pools, poller, fences and advisory-lock space.
+  `TenantRef` carries the cluster, and `PostgresEngine` becomes a map of
+  them.
+- A placement rule for new tenants (`PROXYDB_PG_PLACE=fewest|<name>`).
+  Moving a tenant between clusters reuses the `engine_migrate` job
+  (pg → pg copy, read-only window, registry flip) and maintenance mode
+  (§8b of `postgres.md`).
+- For small nodes: pools start empty (`min_idle` 0) and the L1 reaper
+  shrinks them, so a configured but idle cluster costs nothing.
+
+This is the largest phase, and it touches the registry schema and
+works-admin's move UI. **Decide whether it's needed before starting it.**
+
+## 8. Configuration
+
+| Var | `standard` | `small` | Phase |
+|---|---|---|---|
+| `PROXYDB_PROFILE` | `standard` | `small` | L1 |
+| `PROXYDB_SQLITE_CACHE_KB` | 20000 | 2000 | L1 |
+| `PROXYDB_SQLITE_HEAP_MB` | 0 (off) | 48 | L1 |
+| `PROXYDB_SQLITE_MAX_OPEN` | 512 | 32 | L1 |
+| `PROXYDB_IDLE_TIMEOUT_SECS` | 1800 | 300 | exists |
+| `PROXYDB_MAX_RESULT_MB` | 256 | 32 | L1 |
+| `PROXYDB_MAX_FRAME_MB` | 64 | 64 | L1 |
+| `PROXYDB_MAX_INFLIGHT` | 1024 | 64 | L1 |
+| `PROXYDB_PG_WRITE_POOL_MAX` / `READ_POOL_MAX` | 32 / 32 | 8 / 4 | exists |
+| `PROXYDB_PG_IDLE_SECS` | 300 | 60 | L1 |
+| `PROXYDB_PG_REPLICA_POLL_MS` | 25 | 200 | L2 |
+| `PROXYDB_WORKER_THREADS` | cores | cores | L2 |
+| `PROXYDB_SQLITE_STMT_CACHE` | 64 | 32 | L3 |
+| `PROXYDB_SQLITE_READERS` | 0 → 2 after soak | 2 | L4 |
+| `PROXYDB_SQLITE_READER_CACHE_KB` | 2000 | 512 | L4 |
+
+## 9. Risks
+
+- **The in-flight cap could bring back the transaction deadlock.** The tx
+  methods must bypass it; L1 has a test for exactly that.
+- **The result cap breaks a caller that reads a huge table in one go**
+  (exports, a migration's backfill). Before choosing the `standard` default,
+  find the largest real result: L0 adds a `proxydb_result_bytes` histogram,
+  and it should run on the stack for a few days.
+- **Small caches mean more disk reads.** A cgroup counts the page cache
+  toward its limit but reclaims it, so watch IO wait in the bench, not
+  just RSS.
+- **A reader can starve checkpoints**, letting the WAL grow without bound,
+  if a reader ever holds a statement across RPCs. L4 forbids that and
+  tests it.
+- **`spawn_blocking` adds a thread hop to every call**, a few µs. On the
+  `standard` profile it's a cost; it's paid for by not stalling the
+  runtime. The L0 bench decides.
+- **Consumer bumps.** L1's frame cap, L5, and the §0 fix reach nobody until
+  works-server, works-consumer, works-agent, works-admin, works-payment,
+  works-auction, works-storefront and works-core all move to the same `rev`.
+
+## Open questions
+
+- **Q1.** By "multi connection databases", did you mean readers per tenant
+  (§5), several client channels (§6), several Postgres clusters (§7), or
+  something else, such as reaching *external* databases (MySQL, another
+  Postgres) through proxydb? §5 and §6 are planned; §7 waits on your
+  answer; external databases aren't planned.
+- **Q2.** Swap libsql for rusqlite (D4)? It gives a smaller binary,
+  `prepare_cached`, and a sync API that suits L3. It costs a bigger diff,
+  and we'd have to re-check FTS5 and every libsql-specific behaviour the
+  tests depend on (`tests/sqlite_search.rs`).
+- **Q3.** Is 128 MiB the right `small` budget, or should works-n0's real
+  limit set it?
+- **Q4.** Should a sqlite-only build (Cargo feature `postgres` off) ship as
+  a separate, smaller image for self-hosted nodes that never run Postgres?
