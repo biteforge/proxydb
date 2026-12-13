@@ -346,8 +346,44 @@ fn build_tls_acceptor() -> anyhow::Result<TlsAcceptor> {
 // ---------------------------------------------------------
 // 5. Application Entry
 // ---------------------------------------------------------
+/// Whether this server answers `GET /readyz` with 200 on its metrics
+/// listener (`PROXYDB_METRICS_ADDR`, an unspecified address meaning this
+/// host) within `wait`. Ready means the RPC listener is up and the server is
+/// built; it turns false again while shutting down. Plain HTTP over a TCP
+/// stream: probing the mTLS port instead would log a failed handshake on
+/// every check.
+fn healthcheck(wait: Duration) -> bool {
+    use std::io::{Read, Write};
+    let mut addr: std::net::SocketAddr = std::env::var("PROXYDB_METRICS_ADDR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 9090)));
+    if addr.ip().is_unspecified() {
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, wait) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(wait));
+    let _ = stream.set_write_timeout(Some(wait));
+    if stream
+        .write_all(b"GET /readyz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head).is_ok() && head.starts_with(b"HTTP/1.") && &head[9..12] == b"200"
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // `proxydb-server --healthcheck`: exit 0 when the server says it is
+    // ready, 1 otherwise. The container image has no shell, so this is what
+    // compose's healthcheck runs.
+    if std::env::args().skip(1).any(|a| a == "--healthcheck") {
+        std::process::exit(if healthcheck(Duration::from_secs(2)) { 0 } else { 1 });
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
