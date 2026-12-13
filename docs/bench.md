@@ -52,6 +52,10 @@ Baseline taken 2026-12-14 with `sample/bench/run.sh` as above.
 | L2, `small` | 128 MiB / 0.5 | 55–60 MiB, RSS 61 MiB | 1.4–4.6 / 55–65 ms | 70–103 ms | refused | image 19.6 MB (was 22.5). Within L1's noise |
 | L2 lite, `small` | 128 MiB / 0.5 | 55–64 MiB, RSS 61 MiB | 1.9–4.0 / 46–58 ms | 45–61 ms | refused | image **17.7 MB**, no Postgres engine. Within L1's noise |
 | L2 + mimalloc, `small` | 128 MiB / 0.5 | 65–109 MiB, **RSS 100 MiB** | 2.1–2.9 / 48–53 ms | 62–102 ms | refused | 60 MiB RSS with `MIMALLOC_PURGE_DELAY=0`, no faster. Kept opt-in (`--features mimalloc`) |
+| L3, `small`, no cap on concurrent SQLite calls | 128 MiB / 0.5 | 55–59 MiB | **0.7–0.9** / **111–194** ms | 102–265 ms | refused | parallel aggregates spend the CFS quota early in each period, then every thread is throttled |
+| L3, `small` (1 slot, the default at 0.5 vCPU) | 128 MiB / 0.5 | 55–59 MiB | 2.6–4.6 / **54–55** ms | 68–85 ms | refused | point reads p99 43–50 ms |
+| L3, `small`, `PROXYDB_SQLITE_THREADS=2` | 128 MiB / 0.5 | 56 MiB | **0.6–1.0** / 50–90 ms | 100 ms | refused | faster median, noisier tail |
+| L3, `standard` | 1 GiB / 0.5 | 360 MiB | 22.7 / 107 ms | 111 ms | returned, 206 MB | unchanged from baseline |
 
 Runs are noisy at half a CPU: the stack's 27 containers share the OrbStack
 VM. Compare medians of several runs, not single numbers. After L1, `small`
@@ -63,3 +67,17 @@ L2 (allocator, LTO, debug-level spans, the registry cache, the lite build)
 moved nothing past the noise at this load. Reads still wait behind
 `GROUP BY`s on the async workers, which L3 removes. The lite build saves
 image size, not memory: the Postgres code is cold when no tenant uses it.
+
+
+L3 moves SQLite to blocking threads. At half a vCPU and 200 ops/s the
+aggregates alone use most of the CPU, so the tail is set by queueing, not
+by where SQLite runs. Running SQLite calls in parallel past the quota made
+the tail worse (CFS throttling), so their concurrency is now capped at the
+usable cores (`PROXYDB_SQLITE_THREADS`). What L3 buys at this size is
+async workers that are never blocked (TLS handshakes, the metrics
+listener and the Postgres engine keep running during a long scan) and
+real parallelism once there is more than one core.
+
+Open: `standard` reads have a p50 of 22 ms where `small` reads have 1–5 ms,
+on the same load and CPU, since the baseline. Each profile's page cache
+(20 MB against 2 MB per tenant) is the first suspect. Not chased yet.

@@ -10,7 +10,7 @@ send SQL to it over **tarpc + bincode on mutual TLS** (port **8443**), naming a
 tenant on every call; proxydb runs it against that tenant's database and
 returns typed rows (`ProxyValue`).
 
-Today one engine exists: **libsql, one file per tenant** at
+The SQLite engine keeps **one libsql file per tenant** at
 `./data/<tenant_id>.db`, opened on first use. A PostgreSQL engine with
 schema-per-tenant and a read/write split is being built —
 **read [`docs/plan/postgres.md`](docs/plan/postgres.md) before changing the
@@ -24,7 +24,7 @@ progress tracker.
 | `src/lib.rs` | The contract: `ProxyValue`, `ResultSet`/`ExecuteResult`/`BatchResult`, the `DatabaseProxy` tarpc trait, the `ERR_*` prefixes, `validate_tenant_id` |
 | `src/client.rs` | `proxydb::client`: an sqlx-flavoured client bound to one tenant, plus `connect_mtls` |
 | `src/server/mod.rs` | `ProxyServer`: validation, routing to an engine, interactive transaction sessions and their idle sweep, metrics, `serve_connection` |
-| `src/engine/` | `Engine`/`EngineTx` traits; `sqlite.rs` (libsql), `postgres.rs` (schema + role per tenant, advisory lock per write), `translate.rs` (`?`→`$n` and the SQLite bridge rules) |
+| `src/engine/` | `Engine`/`EngineTx` traits; `sqlite.rs` (libsql-rusqlite on blocking threads), `postgres.rs` (schema + role per tenant, advisory lock per write), `translate.rs` (`?`→`$n` and the SQLite bridge rules) |
 | `src/registry.rs` | Which engine holds a tenant; the `proxydb.tenants` table on Postgres, and provisioning |
 | `src/server/listen.rs` | The mTLS listener (`serve_tls`, `tls_acceptor`): concurrent, time-limited handshakes |
 | `src/main.rs` | The `proxydb-server` binary: env, sweeps, `/metrics` and health on 9090, graceful shutdown |
@@ -99,6 +99,8 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_PROFILE` | `standard` | `small` sets the lean defaults below (docs/plan/lean-runtime.md §8); each variable still overrides it |
 | `PROXYDB_SQLITE_CACHE_KB` | 20000 (`small` 2000) | page cache per tenant connection |
 | `PROXYDB_SQLITE_MAX_OPEN` | 512 (`small` 32) | tenants kept open; past it the least recently used idle one is closed |
+| `PROXYDB_SQLITE_THREADS` | usable cores | SQLite calls running at once; more than the CPU quota only adds throttling |
+| `PROXYDB_SQLITE_STMT_CACHE` | 64 (`small` 32) | prepared statements kept per tenant connection |
 | `PROXYDB_SQLITE_HEAP_MB` | 0 (`small` 48) | process-wide soft ceiling on SQLite's memory |
 | `PROXYDB_SQLITE_TEMP_STORE` | `memory` (`small` `file`) | where sorts and temporary indexes go |
 | `PROXYDB_MAX_RESULT_MB` | 0 = none (`small` 32) | a bigger result is refused with `ERR_SQL`; counts a batch's results together. Also sets the frame limit |
@@ -123,12 +125,21 @@ The listen port is hardcoded to **8443**.
   Change the text and callers misclassify silently.
 - **Consumers pin a rev**, and works-server and works-consumer must pin the
   same one. A change here reaches nobody until each bumps its `rev`.
-- **End a SQLite transaction with `end_tx`, never with libsql's
-  `commit()`/`rollback()`.** Those consume the transaction, and when the
-  statement fails, dropping it runs libsql's own rollback with `.unwrap()`
-  (libsql 0.9.30): a ROLLBACK that fails too panics. `end_tx` sends
-  COMMIT/ROLLBACK itself, retries the rollback, and leaks the transaction
-  (resetting the tenant's connection) rather than let that Drop run.
+- **SQLite runs on blocking threads, never on the async workers**
+  (lean-runtime L3). The engine is `libsql-rusqlite` (imported as
+  `rusqlite`), the synchronous API over the same libsql C core, so FTS5,
+  the vector type and vector indexes are unchanged. Every call goes
+  through `SqliteEngine::run` (or `SqliteTx::call`): a `rusqlite` call on
+  an async task stalls every tenant behind it.
+- **Transactions are plain BEGIN IMMEDIATE / COMMIT / ROLLBACK, ended
+  with `end_tx`.** There is no transaction object, so nothing can panic
+  on Drop. `run` rolls back anything a call leaves open, and a connection
+  that can't be rolled back is closed (`wedged`), never reused. A
+  `SqliteTx` dropped without commit or rollback is rolled back before its
+  tenant lock goes.
+- **Keep SQLite's error wording**: ``SQL Error: SQLite failure: `<msg>` ``
+  and "Execute returned rows", as the async libsql crate printed them
+  (`sql_text`). works-core matches inside these.
 - **A failed commit may have landed.** When `commit_transaction` or a
   batch fails with `ERR_TX_COMMIT` or a transport error, the commit may
   still have been applied (the connection died after the server committed).
@@ -138,7 +149,7 @@ The listen port is hardcoded to **8443**.
   that request and counts `proxydb_request_panics_total`; it no longer ends
   the process. Dropping the connection future still aborts its requests.
 - **Never write a tenant's `.db` file while the server is running** — a
-  concurrent writer outside libsql corrupts it. Stop the server first.
+  concurrent writer outside proxydb corrupts it. Stop the server first.
 - **"Stopped" means the process has exited, not that 8443 is closed.** On
   SIGTERM the listener closes at once, but channels clients already hold are
   served for up to `PROXYDB_SHUTDOWN_GRACE_SECS`. Before that bound existed

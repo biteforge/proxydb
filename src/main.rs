@@ -367,9 +367,9 @@ fn main() -> anyhow::Result<()> {
     if threads.worker_threads > 0 {
         rt.worker_threads(threads.worker_threads);
     }
-    // Blocking threads are for SQLite calls (L3): one per open connection is
-    // all that can run at once, since each connection is used by one caller
-    // at a time. Tokio's default is 512.
+    // Blocking threads are for SQLite calls (L3). PROXYDB_SQLITE_THREADS
+    // bounds how many run at once; this only caps the pool (tokio's default
+    // is 512) for whatever else uses it.
     rt.max_blocking_threads(threads.sqlite.max_open.clamp(16, 512) + 8);
     rt.build()?.block_on(serve())
 }

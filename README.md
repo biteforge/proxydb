@@ -109,7 +109,7 @@ tx.commit().await?; // or tx.rollback().await?
 
 ## Cargo features
 
-- `server` (**on by default**) — the `ProxyServer` implementation and its dependencies (`libsql`, `dashmap`, `axum`, `uuid`, `metrics`, `metrics-exporter-prometheus`). Needed to build `proxydb-server` (and this repo's own binaries/tests).
+- `server` (**on by default**) — the `ProxyServer` implementation and its dependencies (`libsql-rusqlite`, `dashmap`, `axum`, `uuid`, `metrics`, `metrics-exporter-prometheus`). Needed to build `proxydb-server` (and this repo's own binaries/tests).
 - A client-only consumer (e.g. `books-core`, over a git dependency) should depend on this crate with `default-features = false`: it gets the `DatabaseProxy` trait, the `ProxyValue`/`ResultSet`/`BatchResult`/`ExecuteResult` wire types, the error-prefix constants, `validate_tenant_id`, and the `proxydb::client` ergonomic wrapper — without pulling in the server's dependency tree at all.
 
 ## Security: mTLS is required

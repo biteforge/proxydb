@@ -36,6 +36,12 @@ pub struct SqliteOptions {
     /// The largest result a statement may return, bytes
     /// (`PROXYDB_MAX_RESULT_MB`). 0 = no cap. Shared with the Postgres engine.
     pub max_result_bytes: usize,
+    /// Prepared statements kept per connection (`PROXYDB_SQLITE_STMT_CACHE`).
+    pub stmt_cache: usize,
+    /// SQLite calls running at once (`PROXYDB_SQLITE_THREADS`); 0 = one per
+    /// core the process may use. More than the CPU quota buys nothing but
+    /// throttling, which every request then pays for.
+    pub threads: usize,
 }
 
 impl Default for SqliteOptions {
@@ -86,6 +92,8 @@ impl Tuning {
                     // D12: set from the proxydb_result_bytes histogram once
                     // it has run on the stack; no cap until then.
                     max_result_bytes: 0,
+                    stmt_cache: 64,
+                    threads: 0,
                 },
                 sqlite_heap_mb: 0,
                 idle_timeout: Duration::from_secs(1800),
@@ -100,7 +108,7 @@ impl Tuning {
             },
             Profile::Small => Tuning {
                 profile,
-                sqlite: SqliteOptions { cache_kb: 2_000, max_open: 32, temp_store_file: true, max_result_bytes: 32 * MIB },
+                sqlite: SqliteOptions { cache_kb: 2_000, max_open: 32, temp_store_file: true, max_result_bytes: 32 * MIB, stmt_cache: 32, threads: 0 },
                 sqlite_heap_mb: 48,
                 idle_timeout: Duration::from_secs(300),
                 max_frame_bytes: 64 * MIB,
@@ -141,6 +149,12 @@ impl Tuning {
                 "memory" => false,
                 other => return Err(format!("PROXYDB_SQLITE_TEMP_STORE must be file or memory, not {other:?}")),
             };
+        }
+        if let Some(v) = num(&get, "PROXYDB_SQLITE_THREADS")? {
+            t.sqlite.threads = v;
+        }
+        if let Some(v) = num(&get, "PROXYDB_SQLITE_STMT_CACHE")? {
+            t.sqlite.stmt_cache = v;
         }
         if let Some(v) = num(&get, "PROXYDB_SQLITE_HEAP_MB")? {
             t.sqlite_heap_mb = v;
@@ -219,6 +233,10 @@ mod tests {
         assert_eq!(t.pg_replica_poll, Duration::from_millis(200));
         let t = Tuning::from_vars(vars(&[("PROXYDB_PG_REPLICA_POLL_MS", "50"), ("PROXYDB_WORKER_THREADS", "2")])).unwrap();
         assert_eq!((t.pg_replica_poll, t.worker_threads), (Duration::from_millis(50), 2));
+        assert_eq!(Tuning::from_vars(vars(&[])).unwrap().sqlite.stmt_cache, 64);
+        assert_eq!(Tuning::from_vars(vars(&[("PROXYDB_PROFILE", "small")])).unwrap().sqlite.stmt_cache, 32);
+        assert_eq!(Tuning::from_vars(vars(&[("PROXYDB_SQLITE_STMT_CACHE", "8")])).unwrap().sqlite.stmt_cache, 8);
+        assert_eq!(Tuning::from_vars(vars(&[("PROXYDB_SQLITE_THREADS", "3")])).unwrap().sqlite.threads, 3);
     }
 
     #[test]
