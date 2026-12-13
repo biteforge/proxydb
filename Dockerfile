@@ -11,40 +11,36 @@ COPY src ./src
 RUN cargo build --locked --release --bin proxydb-server \
 	&& strip /app/target/release/proxydb-server
 
-FROM debian:bookworm-slim AS runtime
+# The runtime image has no shell or tools to create directories, so make
+# them here, owned by uid 999. That is the uid production's data directory
+# is chowned to (works-server deployment/docker-compose.production.yaml).
+# data/ holds a .keep: a fresh named volume copies the image's ownership
+# only from a non-empty directory.
+RUN mkdir -p /rootfs/app/data /rootfs/app/certs \
+	&& touch /rootfs/app/data/.keep \
+	&& chown -R 999:999 /rootfs/app
+
+# The binary is static musl and loads no system library, so the runtime is
+# distroless/static: no shell, no package manager, CA certificates and
+# timezone data only. Health is `proxydb-server --healthcheck`, which asks
+# the metrics listener's /readyz, because there is no bash for /dev/tcp.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS runtime
+
+COPY --from=builder /rootfs/app /app
+COPY --from=builder /app/target/release/proxydb-server /usr/local/bin/proxydb-server
 
 WORKDIR /app
 
-# Debian 12. Debian 10 (buster) stopped getting security fixes in 2024, so
-# its OS findings could never close. The binary is static musl, so the base
-# only matters for the healthcheck: works-server's compose file probes the
-# RPC port with bash's /dev/tcp, and bash is in the base. Nothing else is
-# installed. lsof was dropped, because it pulled Kerberos in through
-# libtirpc. `apt-get upgrade` takes fixes published after the base was cut.
-RUN apt-get update \
-	&& apt-get upgrade -y \
-	&& rm -rf /var/lib/apt/lists/*
+# Mount TLS certificate/key material at /app/certs (e.g.
+# -v "$PWD/certs:/app/certs:ro") and point PROXYDB_TLS_CERT / PROXYDB_TLS_KEY /
+# PROXYDB_TLS_CLIENT_CA at files under it. The server requires mTLS and will
+# not start without valid values for all three.
+USER 999:999
 
-# Create an unprivileged user.
-RUN groupadd --system app \
-	&& useradd --system --gid app --create-home --home-dir /app app
-
-COPY --from=builder /app/target/release/proxydb-server /usr/local/bin/proxydb-server
-
-# generate dir `app/data` for SQLite database files
-RUN mkdir -p /app/data \
-	&& chown -R app:app /app/data
-
-# Mount TLS certificate/key material here (e.g. -v "$PWD/certs:/app/certs:ro")
-# and point PROXYDB_TLS_CERT / PROXYDB_TLS_KEY / PROXYDB_TLS_CLIENT_CA at
-# files under this path. The server requires mTLS and will not start
-# without valid values for all three.
-RUN mkdir -p /app/certs \
-	&& chown -R app:app /app/certs
-
-USER app
-
-EXPOSE 8000
+# 8443: the RPC port (mTLS). 9090: metrics.
+EXPOSE 8443
 EXPOSE 9090
+
+HEALTHCHECK --interval=10s --timeout=3s --retries=15 CMD ["/usr/local/bin/proxydb-server", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/proxydb-server"]
