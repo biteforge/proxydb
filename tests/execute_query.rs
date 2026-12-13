@@ -1,7 +1,7 @@
 mod common;
 
 use common::spawn_test_server;
-use proxydb::{ERR_INVALID_TENANT, ProxyValue};
+use proxydb::{ERR_INVALID_TENANT, ERR_SQL, ProxyValue};
 use tarpc::context;
 
 #[tokio::test]
@@ -196,4 +196,20 @@ async fn surfaces_sql_errors_with_stable_prefix() {
         .expect_err("should fail");
 
     assert!(err.starts_with(proxydb::ERR_SQL), "unexpected error: {err}");
+}
+
+// `INSERT … RETURNING` rides execute_query; a constraint it hits is reported
+// on the first step and must come back as an error, not an empty result.
+#[tokio::test]
+async fn a_failed_insert_returning_is_an_error() {
+    let (client, _data_dir) = spawn_test_server().await;
+    let run = |sql: &str| client.execute_query(context::current(), "tenant".to_string(), sql.to_string(), vec![]);
+    run("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE);").await.expect("rpc call").expect("create");
+    run("INSERT INTO t (name) VALUES ('a') RETURNING id;").await.expect("rpc call").expect("first insert");
+
+    let err = run("INSERT INTO t (name) VALUES ('a') RETURNING id;")
+        .await
+        .expect("rpc call")
+        .expect_err("the duplicate must fail");
+    assert!(err.starts_with(ERR_SQL) && err.contains("UNIQUE"), "unexpected error: {err}");
 }
