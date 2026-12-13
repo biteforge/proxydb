@@ -79,6 +79,22 @@ PROXYDB_TEST_PG_URL=... PROXYDB_TEST_PGVECTOR_URL=postgres://proxydb:proxydb-dev
 # A vector parameter is text cast through text: `$1::text::vector`. Bound
 # straight to `$1::vector` the driver sends text bytes as binary.
 
+# External databases (lean-runtime L7): a TLS Postgres on :5437 with a
+# locally made CA (certs/pg-tls/, gitignored; other-ca.crt is a second CA
+# for the "wrong CA" test). Make the certs once:
+#   cd certs/pg-tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=proxydb pg-tls test CA" -keyout ca.key -out ca.crt
+#   openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+#   printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > ext.cnf
+#   openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 3650 -extfile ext.cnf -out server.crt
+#   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=some other CA" -keyout other-ca.key -out other-ca.crt
+docker run -d --name proxydb-pg-tls -p 5437:5432 -e POSTGRES_USER=proxydb -e POSTGRES_PASSWORD=proxydb-dev \
+  -e POSTGRES_DB=proxydb -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" -v "$PWD/certs/pg-tls":/tls:ro \
+  postgres:17-alpine sh -c 'cp /tls/server.crt /tls/server.key /var/lib/postgresql/ && chown postgres /var/lib/postgresql/server.* &&
+  chmod 600 /var/lib/postgresql/server.key && exec docker-entrypoint.sh postgres -c ssl=on
+  -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key'
+PROXYDB_TEST_PG_URL=... PROXYDB_TEST_PG_TLS_URL=postgres://proxydb:proxydb-dev@localhost:5437/proxydb \
+  cargo test --features pg-tests --test external   # without the TLS URL these tests print a skip line and pass
+
 # The works-core integration test against a local checkout, without editing
 # works-core's Cargo.toml:
 cd ../../worksh-io/works-core && cargo test --features test-support --test proxydb_backend \
@@ -113,6 +129,9 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_WORKER_THREADS` | one per usable core | tokio worker threads |
 | `PROXYDB_PG_CLUSTERS` | none | more Postgres clusters beside the registry's (`default`): `name=postgres://…\|replicas=postgres://…,…;name2=…` |
 | `PROXYDB_PG_PLACE` | `fewest` | where new Postgres tenants go: the cluster with the fewest, or a cluster's name |
+| `PROXYDB_SECRET_KEY` | none | 64 hex characters (`openssl rand -hex 32`); seals external databases' URLs in the registry. Without it nothing can be registered, and a registered tenant's requests fail with `ERR_DB_CONNECT` |
+| `PROXYDB_PG_EXTERNAL_POOL_MAX` | 3 | connections per external database |
+| `PROXYDB_PG_EXTERNAL_BACKOFF_SECS` | 30 | after 3 failed connects in a row, an external tenant's requests fail at once for this long |
 | `PROXYDB_PG_IDLE_SECS` | 300 (`small` 60) | pooled Postgres connections idle longer are closed |
 | `PROXYDB_PG_CHECKOUT_TIMEOUT_MS` | 5000 | how long a Postgres request waits for its tenant permit and a pooled connection, then fails with `ERR_DB_CONNECT` |
 | `PROXYDB_SHUTDOWN_GRACE_SECS` | 10 | after SIGTERM, how long connected clients may keep using their channels before they are closed |
@@ -142,6 +161,11 @@ The listen port is hardcoded to **8443**.
   that can't be rolled back is closed (`wedged`), never reused. A
   `SqliteTx` dropped without commit or rollback is rolled back before its
   tenant lock goes.
+- **An external cluster (`ext:<tenant>`, L7) has no tenant role**: the
+  customer's login owns the schema, so every prelude and move goes through
+  `engine::postgres::set_role`, which leaves `SET LOCAL ROLE` out there.
+  Don't write `SET LOCAL ROLE` by hand. Its engine is built on first use
+  (`ProxyServer::cluster_engine`), so `all_pg()` lists only those built so far.
 - **Readers (L4) answer what `reads_only` says reads**, and anything a
   reader can't answer runs on the writer: a `query_only` refusal, a "no
   such table" (the writer's TEMP tables), and connection-scoped functions

@@ -26,7 +26,7 @@ use super::{Engine, EngineTx};
 use crate::registry::TenantRef;
 use crate::{
     BatchResult, ExecuteResult, ProxyValue, ResultSet, ERR_DB_CONNECT, ERR_SQL, ERR_TX_BEGIN, ERR_TX_COMMIT,
-    ERR_TX_ROLLBACK,
+    ERR_TX_ROLLBACK, ERR_VALIDATION,
 };
 
 /// proxydb's advisory-lock namespace: the first key of every tenant lock.
@@ -138,6 +138,80 @@ fn pool_for(url: &str, max: usize, s: &PgSettings) -> Result<Pool, String> {
     Pool::builder(manager).max_size(max).build().map_err(|e| format!("{ERR_DB_CONNECT}{e}"))
 }
 
+/// A pool on a customer's server (L7): TLS required and verified against
+/// `ca_pem` (the host name included), whatever the URL's `sslmode` says,
+/// and a short connect timeout so an unreachable server fails a request
+/// before its checkout deadline.
+pub(crate) fn external_pool(url: &str, ca_pem: &str, max: usize, s: &PgSettings) -> Result<Pool, String> {
+    let mut cfg = tokio_postgres::Config::from_str(url).map_err(|e| format!("{ERR_VALIDATION}the URL: {e}"))?;
+    cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
+    cfg.connect_timeout(EXTERNAL_CONNECT_TIMEOUT);
+    cfg.options(format!(
+        "-c TimeZone=UTC -c statement_timeout={} -c idle_in_transaction_session_timeout={}",
+        s.statement_timeout_ms, s.idle_in_transaction_timeout_ms
+    ));
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    let mut found = 0;
+    for cert in rustls_pemfile::certs(&mut ca_pem.as_bytes()) {
+        let cert = cert.map_err(|e| format!("{ERR_VALIDATION}the CA: {e}"))?;
+        roots.add(cert).map_err(|e| format!("{ERR_VALIDATION}the CA: {e}"))?;
+        found += 1;
+    }
+    if found == 0 {
+        return Err(format!("{ERR_VALIDATION}the CA has no PEM certificate"));
+    }
+    let tls = tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let manager = Manager::from_config(
+        cfg,
+        tokio_postgres_rustls::MakeRustlsConnect::new(tls),
+        ManagerConfig { recycling_method: RecyclingMethod::Fast },
+    );
+    Pool::builder(manager).max_size(max.max(1)).build().map_err(|e| format!("{ERR_DB_CONNECT}{e}"))
+}
+
+pub(crate) const EXTERNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Fails requests fast after an external server stops answering (L7), so
+/// one customer's dead server ties up nobody's time: after `threshold`
+/// connect failures in a row, requests fail at once for `backoff`; then one
+/// is let through to try again.
+pub(crate) struct Breaker {
+    failures: AtomicU64,
+    open_until_ms: AtomicU64,
+    backoff_ms: AtomicU64,
+    last_error: std::sync::Mutex<Option<String>>,
+}
+
+const BREAKER_THRESHOLD: u64 = 3;
+
+impl Breaker {
+    fn new(backoff: Duration) -> Self {
+        Breaker {
+            failures: AtomicU64::new(0),
+            open_until_ms: AtomicU64::new(0),
+            backoff_ms: AtomicU64::new(backoff.as_millis() as u64),
+            last_error: std::sync::Mutex::new(None),
+        }
+    }
+    pub(crate) fn is_open(&self) -> bool {
+        now_ms() < self.open_until_ms.load(Ordering::Relaxed)
+    }
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+    fn failed(&self, e: &str) {
+        *self.last_error.lock().unwrap() = Some(e.to_string());
+        if self.failures.fetch_add(1, Ordering::Relaxed) + 1 >= BREAKER_THRESHOLD {
+            self.open_until_ms.store(now_ms() + self.backoff_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.failures.store(0, Ordering::Relaxed);
+            metrics::counter!("proxydb_pg_external_breaker_opened_total").increment(1);
+        }
+    }
+    fn succeeded(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+    }
+}
+
 // "0/42AD538" -> its position in the WAL.
 fn parse_lsn(text: &str) -> Option<u64> {
     let (hi, lo) = text.trim().split_once('/')?;
@@ -220,6 +294,8 @@ pub(crate) struct PostgresEngine {
     checkout_timeout_ms: AtomicU64,
     max_result_bytes: std::sync::atomic::AtomicUsize,
     replica_poll_ms: Arc<AtomicU64>,
+    // External clusters only (L7).
+    breaker: Option<Breaker>,
 }
 
 /// The default wait for a pooled connection: under the 10 s a tarpc caller
@@ -266,7 +342,29 @@ impl PostgresEngine {
             checkout_timeout_ms: AtomicU64::new(DEFAULT_CHECKOUT_TIMEOUT.as_millis() as u64),
             max_result_bytes: std::sync::atomic::AtomicUsize::new(0),
             replica_poll_ms: poll_ms,
+            breaker: None,
         })
+    }
+
+    /// The engine of an external cluster (L7): no replicas, and a circuit
+    /// breaker in front of its pool.
+    pub(crate) fn external(pool: Pool, settings: &PgSettings, backoff: Duration) -> Result<Self, String> {
+        let settings = PgSettings { replica_urls: vec![], ..settings.clone() };
+        let mut engine = Self::new(pool, &settings)?;
+        engine.breaker = Some(Breaker::new(backoff));
+        Ok(engine)
+    }
+
+    pub(crate) fn breaker(&self) -> Option<&Breaker> {
+        self.breaker.as_ref()
+    }
+
+    /// Takes the request limits another engine was given (with_tuning,
+    /// the checkout timeout): for an engine built after them.
+    pub(crate) fn copy_limits_from(&self, other: &PostgresEngine) {
+        self.set_max_result_bytes(other.max_result_bytes());
+        self.set_checkout_timeout(Duration::from_millis(other.checkout_timeout_ms.load(Ordering::Relaxed)));
+        self.replica_poll_ms.store(other.replica_poll_ms.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     pub(crate) fn pool(&self) -> &Pool {
@@ -361,8 +459,29 @@ impl PostgresEngine {
                 ));
             }
         };
+        if let Some(b) = &self.breaker {
+            if b.is_open() {
+                return Err(format!(
+                    "{ERR_DB_CONNECT}external database unreachable: {}",
+                    b.last_error().unwrap_or_default()
+                ));
+            }
+        }
         let client = match tokio::time::timeout_at(deadline, self.pool.get()).await {
-            Ok(client) => client.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?,
+            Ok(Ok(client)) => {
+                if let Some(b) = &self.breaker {
+                    b.succeeded();
+                }
+                client
+            }
+            Ok(Err(e)) => {
+                let e = pg_pool_err(&e);
+                if let Some(b) = &self.breaker {
+                    b.failed(&e);
+                    return Err(format!("{ERR_DB_CONNECT}external database unreachable: {e}"));
+                }
+                return Err(format!("{ERR_DB_CONNECT}{e}"));
+            }
             Err(_) => {
                 metrics::counter!("proxydb_pg_checkout_timeouts_total", "waiting_for" => "pool").increment(1);
                 let status = self.pool.status();
@@ -443,15 +562,26 @@ async fn poll_replicas(primary: Pool, replicas: Vec<Arc<Replica>>, every_ms: Arc
 // transaction so they end with it. A write also takes the tenant lock. If any
 // of them fails the transaction is aborted, so a statement sent behind them
 // can never run as anyone but the tenant.
+/// `SET LOCAL ROLE` to the tenant's role, except on an external cluster
+/// (L7), where the customer's login owns the one tenant's schema and there
+/// is no other tenant to wall off.
+pub(crate) fn set_role(schema: &str, cluster: &str) -> String {
+    if crate::registry::is_external(cluster) {
+        String::new()
+    } else {
+        format!("SET LOCAL ROLE \"{schema}\"; ")
+    }
+}
+
 fn read_prelude(t: &TenantRef) -> String {
-    format!("BEGIN; SET LOCAL ROLE \"{0}\"; SET LOCAL search_path TO \"{0}\", proxydb_fn", t.schema)
+    format!("BEGIN; {1}SET LOCAL search_path TO \"{0}\", proxydb_fn", t.schema, set_role(&t.schema, &t.cluster))
 }
 
 // For SQL that looks like a read. READ ONLY makes Postgres enforce it, so
 // committing in the background is safe; a statement that writes after all
 // (`WITH w AS (INSERT …) SELECT …`) is refused, and run again as a write.
 fn read_only_prelude(t: &TenantRef) -> String {
-    format!("BEGIN READ ONLY; SET LOCAL ROLE \"{0}\"; SET LOCAL search_path TO \"{0}\", proxydb_fn", t.schema)
+    format!("BEGIN READ ONLY; {1}SET LOCAL search_path TO \"{0}\", proxydb_fn", t.schema, set_role(&t.schema, &t.cluster))
 }
 
 fn is_read_only_refusal(e: &str) -> bool {
@@ -460,9 +590,11 @@ fn is_read_only_refusal(e: &str) -> bool {
 
 fn write_prelude(t: &TenantRef) -> String {
     format!(
-        "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL ROLE \"{0}\"; SET LOCAL search_path TO \"{0}\", proxydb_fn; \
+        "BEGIN ISOLATION LEVEL READ COMMITTED; {2}SET LOCAL search_path TO \"{0}\", proxydb_fn; \
          SELECT pg_advisory_xact_lock({LOCK_NAMESPACE}, {1})",
-        t.schema, t.lock_key
+        t.schema,
+        t.lock_key,
+        set_role(&t.schema, &t.cluster)
     )
 }
 
@@ -557,6 +689,22 @@ impl Drop for Lease {
             }
         }
     }
+}
+
+// A pool's failure to connect, with the cause (a TLS or auth error says
+// more than "error connecting to server").
+fn pg_pool_err(e: &deadpool_postgres::PoolError) -> String {
+    use std::error::Error as _;
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let more = c.to_string();
+        if !text.contains(&more) {
+            text = format!("{text}: {more}");
+        }
+        cause = c.source();
+    }
+    text
 }
 
 pub(crate) fn pg_err(prefix: &str, e: tokio_postgres::Error) -> String {

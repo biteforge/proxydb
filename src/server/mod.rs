@@ -1,6 +1,8 @@
 pub mod limits;
 pub mod listen;
 pub mod tuning;
+#[cfg(feature = "postgres")]
+mod external;
 // ---------------------------------------------------------
 // Server implementation
 // ---------------------------------------------------------
@@ -31,7 +33,7 @@ use crate::engine::translate::reads_only;
 use crate::{
     ERR_DB_BUILD,
     validate_tenant_id, BatchResult, DatabaseProxy, DatabaseProxyRequest, DatabaseProxyResponse, ExecuteResult,
-    CommitStatus, EngineJob, MaintenanceRequest, Preflight, ProxyValue, ResultSet, TargetSchema, TenantInfo, TenantStatus,
+    CommitStatus, EngineJob, ExternalReport, ExternalRequest, MaintenanceRequest, Preflight, ProxyValue, ResultSet, TargetSchema, TenantInfo, TenantStatus,
     ERR_DB_CONNECT, ERR_FORBIDDEN, ERR_SQL,
     ERR_TENANT_MAINTENANCE, ERR_TX_NOT_FOUND, ERR_VALIDATION,
 };
@@ -75,6 +77,11 @@ pub struct ProxyServer {
     // the default cluster, where the registry lives.
     #[cfg(feature = "postgres")]
     pg_clusters: Arc<std::collections::BTreeMap<String, Arc<PostgresEngine>>>,
+    // Customers' own servers (L7), built on first use from the registry.
+    #[cfg(feature = "postgres")]
+    externals: Arc<DashMap<String, Arc<PostgresEngine>>>,
+    #[cfg(feature = "postgres")]
+    external: Arc<external::ExternalConfig>,
     registry: Arc<Registry>,
     tx_sessions: Arc<DashMap<String, Arc<TxSession>>>,
     // Who is on the other end of this connection: the URI SAN of its client
@@ -134,6 +141,10 @@ impl ProxyServer {
             postgres: None,
             #[cfg(feature = "postgres")]
             pg_clusters: Default::default(),
+            #[cfg(feature = "postgres")]
+            externals: Default::default(),
+            #[cfg(feature = "postgres")]
+            external: Default::default(),
             registry: Arc::new(Registry::sqlite_only(data_dir)),
             tx_sessions: Arc::new(DashMap::new()),
             inflight: None,
@@ -153,22 +164,12 @@ impl ProxyServer {
         self.postgres.as_deref()
     }
 
-    /// The engine of one Postgres cluster.
+    // Every Postgres cluster's engine built so far, the default first.
     #[cfg(feature = "postgres")]
-    pub(crate) fn cluster_engine(&self, name: &str) -> Result<&PostgresEngine, String> {
-        if name == DEFAULT_CLUSTER {
-            return self.postgres.as_deref().ok_or_else(|| format!("{ERR_VALIDATION}the postgres engine is not enabled"));
-        }
-        self.pg_clusters
-            .get(name)
-            .map(|e| e.as_ref())
-            .ok_or_else(|| format!("{ERR_VALIDATION}cluster {name} is not configured on this proxydb"))
-    }
-
-    // Every Postgres cluster's engine, the default first.
-    #[cfg(feature = "postgres")]
-    fn all_pg(&self) -> impl Iterator<Item = &Arc<PostgresEngine>> {
-        self.postgres.iter().chain(self.pg_clusters.values())
+    fn all_pg(&self) -> Vec<Arc<PostgresEngine>> {
+        let mut all: Vec<_> = self.postgres.iter().chain(self.pg_clusters.values()).cloned().collect();
+        all.extend(self.externals.iter().map(|e| e.value().clone()));
+        all
     }
 
     /// Adds more Postgres clusters beside the default one, and the rule for
@@ -258,19 +259,29 @@ impl ProxyServer {
     // `postgres:<cluster>` (between clusters, L6).
     #[cfg(feature = "postgres")]
     async fn move_fingerprint(&self, tenant_id: &str, target: &str) -> Result<String, String> {
-        match crate::migrate_cluster::cluster_target(target) {
-            _ if target == "postgres" => self.sqlite_fingerprint(tenant_id).await,
-            Some(_) => self.pg_fingerprint(tenant_id).await,
-            None => Err(format!("{ERR_VALIDATION}a move's target is postgres or postgres:<cluster>, not {target}")),
+        if target != "postgres" && crate::migrate_cluster::cluster_target(target).is_none() {
+            return Err(format!("{ERR_VALIDATION}a move's target is postgres or postgres:<cluster>, not {target}"));
+        }
+        match self.registry.resolve(tenant_id).await?.backend {
+            Backend::Sqlite => self.sqlite_fingerprint(tenant_id).await,
+            Backend::Postgres => self.pg_fingerprint(tenant_id).await,
         }
     }
 
     #[cfg(feature = "postgres")]
     async fn run_move(&self, tenant_id: &str, target: &str, schema: &TargetSchema, commit: bool) -> Result<crate::MoveReport, String> {
-        match crate::migrate_cluster::cluster_target(target) {
-            _ if target == "postgres" => self.move_to_postgres(tenant_id, schema, commit).await,
-            Some(cluster) => self.move_to_cluster(tenant_id, cluster, schema, commit).await,
-            None => Err(format!("{ERR_VALIDATION}a move's target is postgres or postgres:<cluster>, not {target}")),
+        let cluster = match crate::migrate_cluster::cluster_target(target) {
+            _ if target == "postgres" => return self.move_to_postgres(tenant_id, schema, commit).await,
+            Some(cluster) => cluster,
+            None => return Err(format!("{ERR_VALIDATION}a move's target is postgres or postgres:<cluster>, not {target}")),
+        };
+        // A customer's server holds its own tenant and no other (D7).
+        if crate::registry::is_external(cluster) && cluster != crate::registry::external_cluster(tenant_id) {
+            return Err(format!("{ERR_VALIDATION}{cluster} holds another tenant's database, not {tenant_id}'s"));
+        }
+        match self.registry.resolve(tenant_id).await?.backend {
+            Backend::Sqlite => self.move_to_postgres_on(tenant_id, schema, Some(cluster), commit).await,
+            Backend::Postgres => self.move_to_cluster(tenant_id, cluster, schema, commit).await,
         }
     }
 
@@ -420,6 +431,8 @@ impl ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
             postgres: Some(Arc::new(PostgresEngine::new(pool.clone(), &settings)?)),
             pg_clusters: Default::default(),
+            externals: Default::default(),
+            external: Arc::new(external::ExternalConfig::from_env(&settings)?),
             registry: Arc::new(Registry::with_postgres(pool, data_dir, unknown)),
             tx_sessions: Arc::new(DashMap::new()),
             inflight: None,
@@ -485,6 +498,15 @@ impl ProxyServer {
     async fn run_move(&self, _tenant_id: &str, _target: &str, _schema: &TargetSchema, _commit: bool) -> Result<crate::MoveReport, String> {
         Err(no_postgres())
     }
+    async fn register_external(&self, _tenant_id: &str, _request: &ExternalRequest) -> Result<ExternalReport, String> {
+        Err(no_postgres())
+    }
+    async fn external_report(&self, _tenant_id: &str) -> Result<ExternalReport, String> {
+        Err(no_postgres())
+    }
+    async fn remove_external(&self, _tenant_id: &str) -> Result<(), String> {
+        Err(no_postgres())
+    }
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -497,7 +519,7 @@ impl ProxyServer {
     /// bookkeeping (lean-runtime L1). Returns how many connections closed.
     pub fn reap_idle_pg(&self, idle: Duration) -> usize {
         #[cfg(feature = "postgres")]
-        return self.all_pg().map(|pg| pg.reap_idle(idle)).sum();
+        return self.all_pg().iter().map(|pg| pg.reap_idle(idle)).sum();
         #[cfg(not(feature = "postgres"))]
         {
             let _ = idle;
@@ -625,7 +647,7 @@ impl ProxyServer {
 
     // Validates the tenant id and returns it resolved, with its engine,
     // after the caller and maintenance checks for what the request does.
-    async fn engine_for_access(&self, tenant_id: &str, access: Access<'_>) -> Result<(TenantRef, &dyn Engine), String> {
+    async fn engine_for_access(&self, tenant_id: &str, access: Access<'_>) -> Result<(TenantRef, Arc<dyn Engine>), String> {
         let (t, engine) = self.engine_for(tenant_id).await?;
         if self.is_admin() && tenant_id != self.access.control_plane_tenant {
             return Err(format!("{ERR_FORBIDDEN}an admin caller reaches only {}", self.access.control_plane_tenant));
@@ -658,17 +680,17 @@ impl ProxyServer {
     }
 
     // Validates the tenant id and returns it resolved, with its engine.
-    async fn engine_for(&self, tenant_id: &str) -> Result<(TenantRef, &dyn Engine), String> {
+    async fn engine_for(&self, tenant_id: &str) -> Result<(TenantRef, Arc<dyn Engine>), String> {
         validate_tenant_id(tenant_id)?;
         let t = self.registry.resolve(tenant_id).await?;
-        let engine: &dyn Engine = match t.backend {
-            Backend::Sqlite => self.sqlite.as_ref(),
+        let engine: Arc<dyn Engine> = match t.backend {
+            Backend::Sqlite => self.sqlite.clone(),
             #[cfg(feature = "postgres")]
             Backend::Postgres if self.postgres.is_none() => {
                 return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled"))
             }
             #[cfg(feature = "postgres")]
-            Backend::Postgres => self.cluster_engine(&t.cluster)?,
+            Backend::Postgres => self.cluster_engine(&t.cluster).await?,
             #[cfg(not(feature = "postgres"))]
             Backend::Postgres => return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled")),
         };
@@ -1150,6 +1172,42 @@ impl DatabaseProxy for ProxyServer {
         }
         .await;
         Self::finish_request("commit_status", result, start.elapsed())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, _ctx, request), fields(tenant_id = %tenant_id))]
+    async fn external_register(self, _ctx: context::Context, tenant_id: String, request: ExternalRequest) -> Result<ExternalReport, String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            validate_tenant_id(&tenant_id)?;
+            self.register_external(&tenant_id, &request).await
+        }
+        .await;
+        Self::finish_request("external_register", result, start.elapsed())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    async fn external_status(self, _ctx: context::Context, tenant_id: String) -> Result<ExternalReport, String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            validate_tenant_id(&tenant_id)?;
+            self.external_report(&tenant_id).await
+        }
+        .await;
+        Self::finish_request("external_status", result, start.elapsed())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    async fn external_remove(self, _ctx: context::Context, tenant_id: String) -> Result<(), String> {
+        let start = Instant::now();
+        let result = async {
+            self.require_admin()?;
+            validate_tenant_id(&tenant_id)?;
+            self.remove_external(&tenant_id).await
+        }
+        .await;
+        Self::finish_request("external_remove", result, start.elapsed())
     }
 }
 

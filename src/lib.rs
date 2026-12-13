@@ -24,6 +24,11 @@ mod migrate;
 #[cfg(feature = "server")]
 #[cfg(feature = "postgres")]
 mod migrate_cluster;
+#[cfg(feature = "server")]
+#[cfg(feature = "postgres")]
+mod secret;
+#[cfg(feature = "postgres")]
+pub use secret::SECRET_KEY_ENV;
 
 
 // ---------------------------------------------------------
@@ -263,6 +268,41 @@ pub struct EngineJob {
 // and sample/client/client.rs keeps its own hand-duplicated copy — inserting
 // a method in the middle would silently shift discriminants for every
 // method declared after it.
+/// Registering a customer's own Postgres as the home of one tenant
+/// (lean-runtime L7, D7). Admin callers only.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ExternalRequest {
+    /// `postgres://login:password@host:port/database`. TLS is always on and
+    /// verified, whatever the URL's `sslmode` says.
+    pub url: String,
+    /// The CA (PEM) that signed the server's certificate.
+    pub ca_pem: String,
+    /// Check only: connect, look, report, save nothing.
+    pub check_only: bool,
+}
+
+/// What proxydb found on an external server, and whether the tenant's
+/// registration is saved.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct ExternalReport {
+    pub tenant_id: String,
+    /// `ext:<tenant_id>`: the target of a move there is `postgres:ext:<tenant_id>`.
+    pub cluster: String,
+    /// The server without its password: `login@host:port/database`.
+    pub display: String,
+    /// `server_version_num`, 0 when it could not be reached.
+    pub server_version: i32,
+    pub pgvector: bool,
+    /// Why it can't be used. Empty: it can.
+    pub problems: Vec<String>,
+    pub registered: bool,
+    /// The tenant lives there now.
+    pub tenant_here: bool,
+    /// The last failure to connect, and whether requests are failing fast.
+    pub last_error: Option<String>,
+    pub breaker_open: bool,
+}
+
 /// What `commit_status` knows about a commit key (lean-runtime C).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum CommitStatus {
@@ -345,6 +385,14 @@ pub trait DatabaseProxy {
     // running on the tenant. `Unknown` covers a key never seen and one older
     // than PROXYDB_COMMIT_KEY_TTL_HOURS, which has been pruned.
     async fn commit_status(tenant_id: String, key: String) -> Result<CommitStatus, String>;
+    // A customer's own Postgres for one tenant (lean-runtime L7), admin
+    // callers only. Registering checks the server first and saves nothing
+    // unless it passes; moving the tenant there is engine_migrate's, with
+    // target `postgres:ext:<tenant_id>`.
+    async fn external_register(tenant_id: String, request: ExternalRequest) -> Result<ExternalReport, String>;
+    async fn external_status(tenant_id: String) -> Result<ExternalReport, String>;
+    // Forgets the registration. Refused while the tenant lives there.
+    async fn external_remove(tenant_id: String) -> Result<(), String>;
 }
 
 // ---------------------------------------------------------
