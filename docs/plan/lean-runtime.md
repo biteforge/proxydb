@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D9 answered the same day (§3). Nothing below is built except §0. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Nothing below is built except §0. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -128,6 +128,22 @@ small node survives a bad minute, so they come first (phase **R**).
   an idempotency key, and `commit_status(tenant, key)` says whether that
   batch landed. Interactive transactions keep the never-resend rule.
   Phase C.
+- **D10. External databases are a paid add-on, and the customer owns
+  their server.** *(Q6.)* works-account gets an entitlement
+  `external_database`, available on paid plans. works-admin's
+  registration refuses a tenant whose signed entitlement doesn't carry
+  it. When the server is slow or down, the business sees a clear banner
+  ("your database server is unreachable"), the same way maintenance
+  windows show today. We support proxydb's side only, and the add-on's
+  terms say so.
+- **D11. New tenants go to the cluster with the fewest tenants**
+  *(L6)*, unless an operator pins one by name (`PROXYDB_PG_PLACE=fewest`
+  by default, or `<cluster>`). External clusters are never chosen
+  automatically.
+- **D12. The `standard` result cap is measured, not guessed** *(L1)*. L0
+  ships the `proxydb_result_bytes` histogram, it runs on the stack for a
+  few days, and the cap is set at about 4× the largest real result.
+  `small` stays at 32 MiB.
 
 ## 4. Phases
 
@@ -208,7 +224,8 @@ only, and no `ERR_*` text changes.
 - [ ] `small`: `temp_store = DEFAULT` (sorts spill to files; point
       `SQLITE_TMPDIR` at a directory on the data volume and check that uid
       999 can write it in the distroless image). Check this against `docs/plan/postgres.md`'s read paths.
-- [ ] **Result cap**: `PROXYDB_MAX_RESULT_MB` (`standard` 256, `small` 32).
+- [ ] **Result cap**: `PROXYDB_MAX_RESULT_MB` (`standard` from L0's
+      histogram, D12; `small` 32).
       Bytes are counted while the result is collected (both engines), and
       collection stops with
       `ERR_SQL result exceeds 32 MiB; page it with LIMIT/OFFSET`. In a
@@ -402,7 +419,9 @@ than one primary can hold, or to place a tenant near its region:
 - Each cluster gets its own pools, poller, fences and advisory-lock space.
   `TenantRef` carries the cluster, and `PostgresEngine` becomes a map of
   them.
-- A placement rule for new tenants (`PROXYDB_PG_PLACE=fewest|<name>`).
+- A placement rule for new tenants (D11): `PROXYDB_PG_PLACE=fewest`
+  (the default) picks the managed cluster with the fewest tenants, and
+  `<name>` pins one. External clusters are never chosen.
   Moving a tenant between clusters reuses the `engine_migrate` job
   (pg → pg copy, read-only window, registry flip) and maintenance mode
   (§8b of `postgres.md`).
@@ -465,9 +484,26 @@ Design:
   upgrades of their server are the customer's. works-admin shows the
   tenant as external, and the snapshot sweep skips it.
 
-Open: whether works-account's plans/entitlements must allow it (a
-"bring your own database" plan), and who supports a slow external
-server. Both are product decisions, recorded as Q6.
+Product side (D10):
+
+- **Entitlement.** works-account adds `external_database` to the signed
+  entitlement document, for paid plans only. works-admin checks it before
+  calling proxydb's registration, and refuses without it. If a plan
+  lapses, the tenant keeps running on its server (we never strand data),
+  but no new external tenant can be registered, and the move-off job
+  stays available.
+- **What the business sees.** The circuit breaker's
+  `ERR_DB_CONNECT external database unreachable` (an existing prefix, so
+  no contract change) becomes one more catalogued sentence in works-core.
+  works-server's `Query.workspaceStatus` reports it as a state beside
+  `read_only` and `offline`, and works-ui shows it in the same banner the
+  maintenance windows use: "Your database server isn't reachable. Your
+  data is safe on it; ask whoever runs it to check." Two locales, en and
+  id.
+- **Who owns it.** The customer owns their server. Our support covers
+  proxydb's side (the connection, TLS, the breaker), and the add-on's
+  terms say so. works-admin shows the tenant as external, with its last
+  connect error, for whoever answers the ticket.
 
 ## 8. Configuration
 
@@ -483,7 +519,7 @@ server. Both are product decisions, recorded as Q6.
 | `PROXYDB_SQLITE_HEAP_MB` | 0 (off) | 48 | L1 |
 | `PROXYDB_SQLITE_MAX_OPEN` | 512 | 32 | L1 |
 | `PROXYDB_IDLE_TIMEOUT_SECS` | 1800 | 300 | exists |
-| `PROXYDB_MAX_RESULT_MB` | 256 | 32 | L1 |
+| `PROXYDB_MAX_RESULT_MB` | measured (D12) | 32 | L1 |
 | `PROXYDB_MAX_FRAME_MB` | 64 | 64 | L1 |
 | `PROXYDB_MAX_INFLIGHT` | 1024 | 64 | L1 |
 | `PROXYDB_PG_WRITE_POOL_MAX` / `READ_POOL_MAX` | 32 / 32 | 8 / 4 | exists |
@@ -526,9 +562,4 @@ server. Both are product decisions, recorded as Q6.
 
 ## Questions
 
-Q1–Q5 were answered on 2026-12-14 and are recorded as D1–D9 in §3.
-
-- **Q6.** External tenants (L7): does works-account sell this as a plan
-  (bring your own database), and who supports a customer whose own server
-  is slow or down? proxydb isolates the failure, but the customer sees
-  their business unavailable.
+All questions were answered on 2026-12-14 and are recorded as D1–D12 in §3. None is open.
