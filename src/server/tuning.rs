@@ -76,6 +76,8 @@ pub struct Tuning {
     /// Tokio worker threads (`PROXYDB_WORKER_THREADS`); 0 = one per core the
     /// process may use.
     pub worker_threads: usize,
+    /// How long commit keys are kept (`PROXYDB_COMMIT_KEY_TTL_HOURS`).
+    pub commit_key_ttl: Duration,
 }
 
 const MIB: usize = 1 << 20;
@@ -105,6 +107,7 @@ impl Tuning {
                 pg_idle: Duration::from_secs(300),
                 pg_replica_poll: Duration::from_millis(25),
                 worker_threads: 0,
+                commit_key_ttl: Duration::from_secs(24 * 3600),
             },
             Profile::Small => Tuning {
                 profile,
@@ -119,6 +122,7 @@ impl Tuning {
                 pg_idle: Duration::from_secs(60),
                 pg_replica_poll: Duration::from_millis(200),
                 worker_threads: 0,
+                commit_key_ttl: Duration::from_secs(24 * 3600),
             },
         }
     }
@@ -182,6 +186,9 @@ impl Tuning {
         }
         if let Some(v) = num(&get, "PROXYDB_PG_REPLICA_POLL_MS")? {
             t.pg_replica_poll = Duration::from_millis(v);
+        }
+        if let Some(v) = num::<u64>(&get, "PROXYDB_COMMIT_KEY_TTL_HOURS")? {
+            t.commit_key_ttl = Duration::from_secs(v * 3600);
         }
         if let Some(v) = num(&get, "PROXYDB_WORKER_THREADS")? {
             t.worker_threads = v;

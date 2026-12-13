@@ -106,6 +106,7 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_MAX_RESULT_MB` | 0 = none (`small` 32) | a bigger result is refused with `ERR_SQL`; counts a batch's results together. Also sets the frame limit |
 | `PROXYDB_MAX_FRAME_MB` | 64 | the largest request, when a result cap is set (one limit covers both directions, so it is at least 2 × the result cap + 1 MiB) |
 | `PROXYDB_MAX_INFLIGHT` | 1024 (`small` 64) | requests that may wait on a tenant at once; tx_query/tx_execute/commit/rollback never wait for a slot |
+| `PROXYDB_COMMIT_KEY_TTL_HOURS` | 24 | how long a keyed batch's key answers `commit_status` |
 | `PROXYDB_PG_REPLICA_POLL_MS` | 25 (`small` 200) | how often replica lag is polled; slower means more fenced reads go to the primary, never a stale one |
 | `PROXYDB_WORKER_THREADS` | one per usable core | tokio worker threads |
 | `PROXYDB_PG_IDLE_SECS` | 300 (`small` 60) | pooled Postgres connections idle longer are closed |
@@ -140,6 +141,11 @@ The listen port is hardcoded to **8443**.
 - **Keep SQLite's error wording**: ``SQL Error: SQLite failure: `<msg>` ``
   and "Execute returned rows", as the async libsql crate printed them
   (`sql_text`). works-core matches inside these.
+- **Keyed batches answer "did it commit?"** (`execute_batch_keyed`,
+  `commit_status`, `ProxyClient::batch_keyed`; lean-runtime C). The key is
+  written to `_proxydb_commits` inside the batch's own transaction.
+  Engine moves skip that table; keep it out of anything that lists a
+  tenant's tables.
 - **A failed commit may have landed.** When `commit_transaction` or a
   batch fails with `ERR_TX_COMMIT` or a transport error, the commit may
   still have been applied (the connection died after the server committed).

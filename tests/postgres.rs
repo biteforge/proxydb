@@ -508,3 +508,29 @@ async fn idle_pooled_connections_are_closed() {
     // And the pool opens new ones when asked.
     h.client.execute_query(ctx(), t, "SELECT 1".into(), vec![]).await.unwrap().expect("query after reaping");
 }
+
+// Lean-runtime C on Postgres: the commit table lives in the tenant's schema.
+#[tokio::test]
+async fn commit_keys_work_on_postgres() {
+    let h = harness().await;
+    let t = h.tenant("keys").await;
+    h.script(&t, "CREATE TABLE n (v bigint UNIQUE)").await;
+    let status = |key: &'static str| {
+        let (c, t) = (h.client.clone(), t.clone());
+        async move { c.commit_status(ctx(), t, key.into()).await.unwrap().unwrap() }
+    };
+    assert_eq!(status("k1").await, proxydb::CommitStatus::Unknown, "no table yet");
+
+    let ins = |v: i64| ("INSERT INTO n VALUES ($1)".to_string(), vec![ProxyValue::Integer(v)]);
+    let b = h.client.execute_batch_keyed(ctx(), t.clone(), vec![ins(1)], "k1".into()).await.unwrap().unwrap();
+    assert_eq!(b.results.len(), 1);
+    assert!(matches!(status("k1").await, proxydb::CommitStatus::Committed { .. }));
+
+    let err = h.client.execute_batch_keyed(ctx(), t.clone(), vec![ins(2)], "k1".into()).await.unwrap().unwrap_err();
+    assert!(err.starts_with(proxydb::ERR_SQL) && err.contains("already used"), "{err}");
+    let err = h.client.execute_batch_keyed(ctx(), t.clone(), vec![ins(3), ins(1)], "k2".into()).await.unwrap().unwrap_err();
+    assert!(err.contains("(statement 2 of 2)"), "{err}");
+    assert_eq!(status("k2").await, proxydb::CommitStatus::Unknown);
+    let n = h.client.execute_query(ctx(), t, "SELECT count(*) FROM n".into(), vec![]).await.unwrap().unwrap();
+    assert_eq!(n.rows[0][0], ProxyValue::Integer(1));
+}

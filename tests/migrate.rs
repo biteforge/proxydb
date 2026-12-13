@@ -446,3 +446,15 @@ async fn the_fingerprint_ignores_what_the_copy_skips() {
     let job = h.admin.engine_migrate(ctx(), t.clone(), "postgres".into(), search_target(false), pf.preflight_hash).await.unwrap();
     assert!(job.is_ok(), "{job:?}");
 }
+
+// Lean-runtime C: proxydb's own commit table is not the tenant's data. A
+// move neither copies it nor reports it missing from the target schema.
+#[tokio::test]
+async fn the_commit_key_table_is_not_moved() {
+    let h = harness().await;
+    let t = h.sqlite_tenant(1.0).await;
+    h.service.execute_batch_keyed(ctx(), t.clone(), vec![], "before-the-move".into()).await.unwrap().unwrap();
+    let pf = h.admin.engine_preflight(ctx(), t, "postgres".into(), target(7)).await.unwrap().unwrap();
+    assert!(pf.report.blockers.is_empty(), "{:?}", pf.report.blockers);
+    assert!(pf.report.tables.iter().all(|c| c.table != "_proxydb_commits"), "{:?}", pf.report.tables);
+}

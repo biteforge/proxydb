@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -424,29 +424,58 @@ sees a schema change, and the error wording.
 
 ### C: a commit key for batches (D9)
 
-- [ ] Appended to the trait (never inserted; mirror it in
+- [x] Appended to the trait (never inserted; mirror it in
       `sample/client/client.rs`): `execute_batch_keyed(tenant, statements,
       key)` and `commit_status(tenant, key) -> CommitStatus { Committed {
       at_ms } | Unknown }`. `execute_batch` itself stays as it is.
-- [ ] The key is written to `_proxydb_commits (key TEXT PRIMARY KEY,
+- [x] The key is written to `_proxydb_commits (key TEXT PRIMARY KEY,
       at_ms INTEGER)` as the **last statement inside the batch's own
       transaction**, so it exists exactly when the batch committed. The
       table is created on first use, on both engines, and `migrate`'s
       table copy skips it. If a key is used twice, the second batch fails
       with `ERR_SQL` and its rows are not written: a resend after an
       unknown outcome can't apply the batch twice.
-- [ ] A sweep deletes keys older than `PROXYDB_COMMIT_KEY_TTL_HOURS` (24).
+- [x] A sweep deletes keys older than `PROXYDB_COMMIT_KEY_TTL_HOURS` (24).
       `commit_status` answers `Unknown` for a key it never saw *or* has
       already pruned, and says so in its doc comment.
-- [ ] Client: `ProxyClient::batch_keyed` makes a key (UUID v4). On a
+- [x] Client: `ProxyClient::batch_keyed` makes a key (UUID v4). On a
       transport error it asks `commit_status` once the channel is back,
       and returns either the result or a clear "did not commit".
 - [ ] works-core adopts it where an atomic batch must not run twice
       (journal posting, document numbering). That is works-core's own
       change, after this rev ships.
-- [ ] Tests: the key appears only on commit; a failed batch leaves no key;
+- [x] Tests: the key appears only on commit; a failed batch leaves no key;
       a duplicate key refuses the resend; pruning; a lost response
       resolved through `commit_status`.
+
+Done 2026-12-14, with these changes from the list above:
+- The column is `commit_key`, not `key`, and the table is created by the
+  keyed batch itself (`CREATE TABLE IF NOT EXISTS`, the first of its extra
+  statements) rather than once per tenant. It costs nothing when the table
+  exists, and it follows the tenant across an engine move without a cache
+  to invalidate. Writes are serialized per tenant on both engines, so two
+  first batches can't race on it.
+- **Pruning rides on keyed batches, not a sweep:** a tenant's keys older
+  than the TTL are deleted inside its next keyed batch, at most once an
+  hour per tenant. A tenant that stops sending keyed batches keeps its
+  last day of keys, which is bounded and harmless.
+- **`commit_status` runs as a one-statement batch**, so it waits for the
+  tenant's writer. A batch whose caller vanished, still running on its
+  blocking thread (L3) or holding its Postgres advisory lock, finishes
+  before the answer: the status can't race the commit. On Postgres this
+  also reads the primary, never a replica. A tenant in `read_only` is read
+  directly.
+- Errors count only the caller's statements ("statement 2 of 2"); a reused
+  key is `ERR_SQL` "commit key … was already used".
+- The client's key is 128 bits from the standard library's random hasher
+  keys, so the client-only build gains no dependency.
+
+Tests: `tests/commit_keys.rs` (the key appears only on commit, a failed
+batch leaves none, a reused key refuses and writes nothing, bad keys,
+pruning, and both lost-answer cases through a redialling `Connection`:
+committed, and never ran), Postgres in `tests/postgres.rs`, and
+`tests/migrate.rs` (a move ignores the table; fails if `copyable_tables`
+stops skipping it).
 
 ### L6: several Postgres clusters (§7)
 
