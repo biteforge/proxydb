@@ -56,6 +56,8 @@ Baseline taken 2026-12-14 with `sample/bench/run.sh` as above.
 | L3, `small` (1 slot, the default at 0.5 vCPU) | 128 MiB / 0.5 | 55–59 MiB | 2.6–4.6 / **54–55** ms | 68–85 ms | refused | point reads p99 43–50 ms |
 | L3, `small`, `PROXYDB_SQLITE_THREADS=2` | 128 MiB / 0.5 | 56 MiB | **0.6–1.0** / 50–90 ms | 100 ms | refused | faster median, noisier tail |
 | L3, `standard` | 1 GiB / 0.5 | 360 MiB | 22.7 / 107 ms | 111 ms | returned, 206 MB | unchanged from baseline |
+| L4, `small` (2 readers) | 128 MiB / 0.5 | 55–60 MiB | 1.9–3.5 / 41–56 ms | **125–146 ms** | refused | reads no longer queue behind writes; with one SQLite slot, writes wait behind more reads |
+| L4, `small`, `PROXYDB_SQLITE_READERS=0` | 128 MiB / 0.5 | 55 MiB | 3.1–4.4 / 46–47 ms | 47–61 ms | refused | L3's behaviour |
 
 Runs are noisy at half a CPU: the stack's 27 containers share the OrbStack
 VM. Compare medians of several runs, not single numbers. After L1, `small`
@@ -81,3 +83,13 @@ real parallelism once there is more than one core.
 Open: `standard` reads have a p50 of 22 ms where `small` reads have 1–5 ms,
 on the same load and CPU, since the baseline. Each profile's page cache
 (20 MB against 2 MB per tenant) is the first suspect. Not chased yet.
+
+L4's readers don't speed this bench up: at half a vCPU there is one SQLite
+slot, so a read that no longer waits for the tenant's writer waits for the
+slot instead, and writes now queue behind more reads. Their point is the
+case this bench doesn't have: a read during another caller's long
+interactive transaction answers at once instead of waiting for the
+transaction (`reader_tests::a_read_does_not_wait_for_an_open_transaction`).
+`small` keeps 2 readers per D5. Whether its write tail is worth that is a
+question for the stack soak, with `PROXYDB_SQLITE_READERS=0` as the
+fallback.

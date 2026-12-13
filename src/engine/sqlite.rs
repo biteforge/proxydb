@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
 use super::{Engine, EngineTx};
 use super::too_large;
+use super::translate::reads_only;
 use crate::registry::TenantRef;
 use crate::server::tuning::SqliteOptions;
 use crate::util::now_millis;
@@ -92,6 +93,21 @@ struct TenantEntry {
     // across the several round trips the transaction spans.
     state: Arc<Mutex<TenantState>>,
     last_accessed: AtomicU64,
+    // Read-only connections beside the writer (lean-runtime L4, §5).
+    readers: std::sync::Mutex<Readers>,
+}
+
+#[derive(Default)]
+struct Readers {
+    idle: Vec<Connection>,
+    // Open readers, idle or in use.
+    open: usize,
+}
+
+// A reader for one statement: one that was idle, or the right to open one.
+enum Lease {
+    Idle(Connection),
+    Open,
 }
 
 impl TenantEntry {
@@ -99,6 +115,31 @@ impl TenantEntry {
         TenantEntry {
             state: Arc::new(Mutex::new(TenantState::Empty)),
             last_accessed: AtomicU64::new(now_millis()),
+            readers: std::sync::Mutex::new(Readers::default()),
+        }
+    }
+
+    fn readers(&self) -> std::sync::MutexGuard<'_, Readers> {
+        self.readers.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // None when `max` readers are all busy: the read goes to the writer.
+    fn lease_reader(&self, max: usize) -> Option<Lease> {
+        let mut r = self.readers();
+        if let Some(c) = r.idle.pop() {
+            return Some(Lease::Idle(c));
+        }
+        (r.open < max).then(|| {
+            r.open += 1;
+            Lease::Open
+        })
+    }
+
+    fn return_reader(&self, conn: Option<Connection>) {
+        let mut r = self.readers();
+        match conn {
+            Some(c) => r.idle.push(c),
+            None => r.open -= 1,
         }
     }
 
@@ -156,6 +197,52 @@ impl Opener {
             TenantState::Ready(conn) => Ok(conn),
             TenantState::Empty => unreachable!("opened above"),
         }
+    }
+}
+
+impl Opener {
+    // A read-only connection: `query_only` refuses any write, so a statement
+    // that turns out to write fails here and runs again on the writer. The
+    // file is never created by a reader (it exists, or reads go to the
+    // writer), and its journal mode is the writer's WAL.
+    fn reader(&self, cache_kb: u64) -> Result<Connection, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags).map_err(|e| format!("{ERR_DB_BUILD}{}", sql_text(&e)))?;
+        conn.set_prepared_statement_cache_capacity(self.stmt_cache);
+        conn.execute_batch(&format!(
+            "PRAGMA query_only = ON; PRAGMA cache_size = -{}; PRAGMA temp_store = {}; PRAGMA busy_timeout = 5000;",
+            cache_kb.max(64),
+            if self.temp_store_file { "FILE" } else { "MEMORY" },
+        ))
+        .map_err(|e| format!("{ERR_DB_BUILD}{}", sql_text(&e)))?;
+        Ok(conn)
+    }
+}
+
+// What a reader made of a statement.
+enum ReaderOutcome {
+    Done(Result<ResultSet, String>),
+    // Run it on the writer: the readers were busy, or the statement turned
+    // out to need the writer (it writes, or names the writer's TEMP table).
+    UseWriter,
+}
+
+// Statements whose answer belongs to one connection: on a reader they would
+// answer for the reader. They stay on the writer.
+fn connection_scoped(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    ["last_insert_rowid", "changes(", "total_changes", "temp.", "sqlite_temp_master", "sqlite_temp_schema"]
+        .iter()
+        .any(|w| lower.contains(w))
+}
+
+// The reader can't run it, but the writer can.
+fn needs_writer(e: &rusqlite::Error) -> bool {
+    match e {
+        rusqlite::Error::SqliteFailure(f, msg) => {
+            f.code == rusqlite::ErrorCode::ReadOnly || msg.as_deref().is_some_and(|m| m.starts_with("no such table"))
+        }
+        _ => false,
     }
 }
 
@@ -425,6 +512,57 @@ impl SqliteEngine {
         }
         result
     }
+
+    // Runs a read on one of the tenant's readers, never waiting for the
+    // writer (lean-runtime L4). A WAL reader that starts after a commit
+    // sees it, so a caller that wrote and then reads sees its own write.
+    // The reader goes back to the pool from the blocking thread itself, so
+    // a caller that gives up doesn't lose it.
+    async fn read_on_reader(&self, tenant_id: &str, sql: &str, values: &[ProxyValue]) -> ReaderOutcome {
+        let entry = self.tenant_entry(tenant_id);
+        let Some(lease) = entry.lease_reader(self.opts.readers) else {
+            metrics::counter!("proxydb_sqlite_reads_total", "on" => "writer_readers_busy").increment(1);
+            return ReaderOutcome::UseWriter;
+        };
+        let (opener, cache_kb, max) = (self.opener(tenant_id), self.opts.reader_cache_kb, self.opts.max_result_bytes);
+        let (sql, values, held) = (sql.to_string(), values.to_vec(), entry.clone());
+        let outcome = blocking(&self.slots, move || {
+            let conn = match lease {
+                Lease::Idle(c) => c,
+                Lease::Open => match opener.reader(cache_kb) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        held.return_reader(None);
+                        tracing::warn!(error = %e, "opening a reader failed; reading on the writer");
+                        return Ok(ReaderOutcome::UseWriter);
+                    }
+                },
+            };
+            let out = std::panic::catch_unwind(AssertUnwindSafe(|| query_rows_raw(&conn, &sql, &values, max, 0)));
+            // A reader holds no snapshot between statements: nothing may be
+            // left open on it, or it would hold back checkpoints.
+            let reusable = out.is_ok() && conn.is_autocommit();
+            held.return_reader(reusable.then_some(conn));
+            Ok(match out {
+                Ok(Ok(rs)) => ReaderOutcome::Done(Ok(rs)),
+                Ok(Err(RowsError::TooLarge(m))) => ReaderOutcome::Done(Err(m)),
+                Ok(Err(RowsError::Sql(e))) if needs_writer(&e) => ReaderOutcome::UseWriter,
+                Ok(Err(RowsError::Sql(e))) => ReaderOutcome::Done(Err(sql_err(e))),
+                Err(_) => ReaderOutcome::Done(Err(format!("{ERR_SQL}the SQLite call panicked"))),
+            })
+        })
+        .await
+        .unwrap_or_else(|e| ReaderOutcome::Done(Err(e)));
+        let on = match &outcome {
+            ReaderOutcome::Done(_) => "reader",
+            ReaderOutcome::UseWriter => "writer_after_reader",
+        };
+        metrics::counter!("proxydb_sqlite_reads_total", "on" => on).increment(1);
+        if matches!(outcome, ReaderOutcome::Done(Ok(_))) {
+            entry.touch();
+        }
+        outcome
+    }
 }
 
 // ---------------------------------------------------------
@@ -496,14 +634,34 @@ fn wedged(tenant_id: &str, state: &mut TenantState, rollback_err: &str) {
 // by an INSERT, a trigger's RAISE, a runtime error mid-scan. It fails the
 // statement; it never ends the rows early as a success.
 fn query_rows(conn: &Connection, sql: &str, values: &[ProxyValue], max_bytes: usize, used: usize) -> Result<ResultSet, String> {
-    let mut stmt = conn.prepare_cached(sql).map_err(sql_err)?;
-    let col_count = stmt.column_count();
-    // Column names only when there is a row, as the engine always answered.
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
-    let mut rows = stmt.query(params(values)).map_err(sql_err)?;
+    query_rows_raw(conn, sql, values, max_bytes, used).map_err(|e| match e {
+        RowsError::Sql(e) => sql_err(e),
+        RowsError::TooLarge(m) => m,
+    })
+}
+
+enum RowsError {
+    Sql(rusqlite::Error),
+    TooLarge(String),
+}
+
+fn query_rows_raw(conn: &Connection, sql: &str, values: &[ProxyValue], max_bytes: usize, used: usize) -> Result<ResultSet, RowsError> {
+    let mut stmt = conn.prepare_cached(sql).map_err(RowsError::Sql)?;
+    let mut rows = stmt.query(params(values)).map_err(RowsError::Sql)?;
     let mut result_rows = Vec::new();
     let mut bytes = used;
-    while let Some(row) = rows.next().map_err(sql_err)? {
+    // The shape comes from the first row, not the prepared statement: a
+    // cached statement whose table another connection altered is prepared
+    // again by SQLite at its first step, and only then has the new columns.
+    // Column names only when there is a row, as the engine always answered.
+    let mut col_count = 0;
+    let mut columns = Vec::new();
+    while let Some(row) = rows.next().map_err(RowsError::Sql)? {
+        if result_rows.is_empty() {
+            let stmt = row.as_ref();
+            col_count = stmt.column_count();
+            columns = stmt.column_names().into_iter().map(str::to_string).collect();
+        }
         let mut row_data = Vec::with_capacity(col_count);
         for i in 0..col_count {
             let v = from_value(row.get::<_, Value>(i).unwrap_or(Value::Null));
@@ -512,10 +670,9 @@ fn query_rows(conn: &Connection, sql: &str, values: &[ProxyValue], max_bytes: us
         }
         result_rows.push(row_data);
         if max_bytes > 0 && bytes > max_bytes {
-            return Err(too_large(max_bytes));
+            return Err(RowsError::TooLarge(too_large(max_bytes)));
         }
     }
-    let columns = if result_rows.is_empty() { Vec::new() } else { names };
     Ok(ResultSet { columns, rows: result_rows })
 }
 
@@ -528,6 +685,11 @@ fn execute_one(conn: &Connection, sql: &str, values: &[ProxyValue]) -> Result<Ex
 #[async_trait]
 impl Engine for SqliteEngine {
     async fn query(&self, t: &TenantRef, sql: &str, values: &[ProxyValue]) -> Result<ResultSet, String> {
+        if self.opts.readers > 0 && reads_only(sql) && !connection_scoped(sql) && self.has_file(&t.id) {
+            if let ReaderOutcome::Done(r) = self.read_on_reader(&t.id, sql, values).await {
+                return r;
+            }
+        }
         let (sql, values, max) = (sql.to_string(), values.to_vec(), self.opts.max_result_bytes);
         self.run(&t.id, move |conn| query_rows(conn, &sql, &values, max, 0)).await
     }
@@ -919,6 +1081,126 @@ mod blocking_tests {
         assert_eq!(err, format!("{ERR_SQL}Execute returned rows"));
         let rs = e.query(&t, "SELECT v FROM n WHERE v > 5", &[]).await.unwrap();
         assert!(rs.columns.is_empty() && rs.rows.is_empty(), "no rows, no column names, as before");
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use crate::registry::Registry;
+
+    fn engine(dir: &Path, readers: usize) -> SqliteEngine {
+        let mut e = SqliteEngine::new(dir.to_path_buf());
+        e.set_options(SqliteOptions { readers, threads: 4, ..SqliteOptions::default() });
+        e
+    }
+
+    async fn n(e: &SqliteEngine, t: &TenantRef, sql: &str) -> i64 {
+        match e.query(t, sql, &[]).await.unwrap().rows[0][0] {
+            ProxyValue::Integer(n) => n,
+            ref v => panic!("{v:?}"),
+        }
+    }
+
+    // The point of readers: an open transaction holds the writer, and
+    // another caller's read of the tenant still answers.
+    #[tokio::test]
+    async fn a_read_does_not_wait_for_an_open_transaction() {
+        for readers in [2, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = engine(dir.path(), readers);
+            let t = Registry::sqlite_ref("t");
+            e.script(&t, "CREATE TABLE n (v INTEGER); INSERT INTO n VALUES (1);").await.unwrap();
+            let tx = e.begin(&t).await.unwrap();
+            tx.execute("INSERT INTO n VALUES (2)", &[]).await.unwrap();
+            let read = tokio::time::timeout(Duration::from_millis(500), e.query(&t, "SELECT count(*) FROM n", &[])).await;
+            if readers > 0 {
+                let rs = read.expect("answered while the transaction is open").unwrap();
+                assert_eq!(rs.rows[0][0], ProxyValue::Integer(1), "the committed state, not the open transaction's");
+            } else {
+                assert!(read.is_err(), "without readers the read waits for the writer");
+            }
+            tx.commit().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_reads_its_own_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 2);
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER)").await.unwrap();
+        for i in 1..=20 {
+            e.execute(&t, "INSERT INTO n VALUES (1)", &[]).await.unwrap();
+            assert_eq!(n(&e, &t, "SELECT count(*) FROM n").await, i);
+        }
+        assert!(e.tenant_entry("t").readers().open >= 1, "the reads went to a reader");
+    }
+
+    #[tokio::test]
+    async fn what_a_reader_cannot_answer_runs_on_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 2);
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER)").await.unwrap();
+        // Looks like a read, writes: query_only refuses it, the writer runs it.
+        let rs = e.query(&t, "WITH x(v) AS (VALUES (7)) INSERT INTO n SELECT v FROM x RETURNING v", &[]).await.unwrap();
+        assert_eq!(rs.rows, vec![vec![ProxyValue::Integer(7)]]);
+        // The writer's own TEMP table and rowid.
+        e.script(&t, "CREATE TEMP TABLE scratch (x INTEGER); INSERT INTO scratch VALUES (5);").await.unwrap();
+        assert_eq!(n(&e, &t, "SELECT x FROM scratch").await, 5);
+        e.execute(&t, "INSERT INTO n VALUES (8)", &[]).await.unwrap();
+        assert_eq!(n(&e, &t, "SELECT last_insert_rowid()").await, 2);
+        // A real error is still an error.
+        let err = e.query(&t, "SELECT nope FROM n", &[]).await.unwrap_err();
+        assert!(err.contains("no such column"), "{err}");
+    }
+
+    // A reader's cached statement, after the writer altered its table:
+    // SQLite prepares it again at its first step, and the answer has the
+    // new columns.
+    #[tokio::test]
+    async fn a_reader_sees_a_schema_change_made_on_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 1);
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER); INSERT INTO n VALUES (1);").await.unwrap();
+        assert_eq!(e.query(&t, "SELECT * FROM n", &[]).await.unwrap().columns, vec!["v"]);
+        assert_eq!(e.tenant_entry("t").readers().open, 1, "that read was a reader's");
+        e.script(&t, "ALTER TABLE n ADD COLUMN w TEXT DEFAULT 'x'").await.unwrap();
+        let rs = e.query(&t, "SELECT * FROM n", &[]).await.unwrap();
+        assert_eq!(rs.columns, vec!["v", "w"]);
+        assert_eq!(rs.rows[0], vec![ProxyValue::Integer(1), ProxyValue::Text("x".into())]);
+    }
+
+    #[tokio::test]
+    async fn readers_are_bounded_and_hold_back_no_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Arc::new(engine(dir.path(), 2));
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER); INSERT INTO n VALUES (1);").await.unwrap();
+        let reads: Vec<_> = (0..16)
+            .map(|_| {
+                let (e, t) = (e.clone(), t.clone());
+                tokio::spawn(async move {
+                    e.query(&t, "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 50000) SELECT count(*) FROM r", &[])
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        for r in reads {
+            r.await.unwrap();
+        }
+        let r = e.tenant_entry("t").readers().open;
+        assert!((1..=2).contains(&r), "{r} readers open");
+        // A TRUNCATE checkpoint finds no reader holding a snapshot (busy = 0).
+        e.execute(&t, "INSERT INTO n VALUES (2)", &[]).await.unwrap();
+        let busy = e
+            .run("t", |c| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).map_err(sql_err))
+            .await
+            .unwrap();
+        assert_eq!(busy, 0);
     }
 }
 

@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C, L4. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -416,7 +416,37 @@ sees a schema change, and the error wording.
 
 ### L4: readers beside the writer (multi-connection SQLite, §5)
 
-- [ ] As designed in §5, behind `PROXYDB_SQLITE_READERS` (D5).
+- [x] As designed in §5, behind `PROXYDB_SQLITE_READERS` (D5).
+
+Done 2026-12-14, with these changes from §5:
+- **When every reader is busy, the read goes to the writer** instead of
+  waiting for a reader. It is never slower than before L4.
+- **More falls back to the writer than §5 listed:** a read that names
+  connection-scoped state (`last_insert_rowid()`, `changes()`, `temp.`)
+  goes straight to the writer, and a reader's "no such table" (the
+  writer's TEMP table) retries on the writer, as a `query_only` refusal
+  does. works-core uses none of these today.
+- **Found while testing: a reader's cached statement after another
+  connection's ALTER.** SQLite prepares it again at its first step, so the
+  result's shape now comes from the first row, not from the statement as
+  prepared. Without that, `SELECT *` lost the new column.
+- The open-tenant cap still counts tenants. A tenant's readers (at most
+  R, with a small cache) close with it. `VACUUM INTO` snapshots stay on
+  the writer.
+- `SqliteOptions::default()` follows `PROXYDB_*`, so a server built
+  without `with_tuning` (as tests build it) does too. The whole suite
+  passes with `PROXYDB_SQLITE_READERS=2` and with 0. The one test that
+  asserts a read *waits* for a transaction (the channel-deadlock guard in
+  `tests/transactions.rs`) pins readers to 0.
+- Metric `proxydb_sqlite_reads_total{on="reader|writer_after_reader|writer_readers_busy"}`.
+
+Tests (`reader_tests`): a read during an open transaction answers with the
+committed state (and, without readers, waits); a caller reads its own
+writes; WITH…INSERT, a TEMP table and `last_insert_rowid()` run on the
+writer (fails without the fallback); readers stay bounded and leave a
+TRUNCATE checkpoint unblocked; a reader sees the writer's ALTER (fails
+with the shape taken from the prepared statement). Bench: no gain at 0.5
+vCPU, with a worse write tail (`docs/bench.md`).
 
 ### L5: more than one channel per client (§6)
 

@@ -18,8 +18,18 @@ pub async fn spawn_test_server() -> (DatabaseProxyClient, tempfile::TempDir) {
 // surface alone.
 pub async fn spawn_test_server_with_handle() -> (DatabaseProxyClient, ProxyServer, tempfile::TempDir)
 {
+    spawn_test_server_with(|_| {}).await
+}
+
+// The same, with settings changed from the environment's.
+#[allow(dead_code)]
+pub async fn spawn_test_server_with(
+    tune: impl FnOnce(&mut proxydb::Tuning),
+) -> (DatabaseProxyClient, ProxyServer, tempfile::TempDir) {
     let data_dir = tempfile::tempdir().expect("create temp data dir");
-    let proxy = ProxyServer::new(data_dir.path());
+    let mut tuning = proxydb::Tuning::from_env().expect("PROXYDB_* settings");
+    tune(&mut tuning);
+    let proxy = ProxyServer::new(data_dir.path()).with_tuning(&tuning);
 
     let (client_transport, server_transport) = tarpc::transport::channel::unbounded();
 

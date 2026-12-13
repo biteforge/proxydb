@@ -449,7 +449,9 @@ async fn proxy_client_ergonomic_wrapper_commit_and_rollback() {
 /// idle-transaction sweep rolled the transaction back.
 #[tokio::test]
 async fn a_query_waiting_on_a_transaction_does_not_block_that_transaction() {
-    let (client, _data_dir) = spawn_test_server().await;
+    // Without readers (lean-runtime L4), so the query does wait for the lock:
+    // with them it would read beside the transaction instead.
+    let (client, _proxy, _data_dir) = common::spawn_test_server_with(|t| t.sqlite.readers = 0).await;
     create_table(&client, "tenant").await;
 
     let tx_id = client

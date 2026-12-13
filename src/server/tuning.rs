@@ -38,6 +38,12 @@ pub struct SqliteOptions {
     pub max_result_bytes: usize,
     /// Prepared statements kept per connection (`PROXYDB_SQLITE_STMT_CACHE`).
     pub stmt_cache: usize,
+    /// Read-only connections per tenant beside its writer
+    /// (`PROXYDB_SQLITE_READERS`, lean-runtime L4). 0 = every read waits for
+    /// the writer, as before.
+    pub readers: usize,
+    /// Page cache per reader, KiB (`PROXYDB_SQLITE_READER_CACHE_KB`).
+    pub reader_cache_kb: u64,
     /// SQLite calls running at once (`PROXYDB_SQLITE_THREADS`); 0 = one per
     /// core the process may use. More than the CPU quota buys nothing but
     /// throttling, which every request then pays for.
@@ -45,8 +51,11 @@ pub struct SqliteOptions {
 }
 
 impl Default for SqliteOptions {
+    // The environment's settings (so a server built without `with_tuning`,
+    // as tests build it, follows PROXYDB_* too), or `standard`'s if they
+    // don't parse.
     fn default() -> Self {
-        Tuning::for_profile(Profile::Standard).sqlite
+        Tuning::from_env().map_or_else(|_| Tuning::for_profile(Profile::Standard).sqlite, |t| t.sqlite)
     }
 }
 
@@ -95,6 +104,9 @@ impl Tuning {
                     // it has run on the stack; no cap until then.
                     max_result_bytes: 0,
                     stmt_cache: 64,
+                    // D5: opt-in on standard until soaked on the stack.
+                    readers: 0,
+                    reader_cache_kb: 2_000,
                     threads: 0,
                 },
                 sqlite_heap_mb: 0,
@@ -111,7 +123,16 @@ impl Tuning {
             },
             Profile::Small => Tuning {
                 profile,
-                sqlite: SqliteOptions { cache_kb: 2_000, max_open: 32, temp_store_file: true, max_result_bytes: 32 * MIB, stmt_cache: 32, threads: 0 },
+                sqlite: SqliteOptions {
+                    cache_kb: 2_000,
+                    max_open: 32,
+                    temp_store_file: true,
+                    max_result_bytes: 32 * MIB,
+                    stmt_cache: 32,
+                    readers: 2,
+                    reader_cache_kb: 512,
+                    threads: 0,
+                },
                 sqlite_heap_mb: 48,
                 idle_timeout: Duration::from_secs(300),
                 max_frame_bytes: 64 * MIB,
@@ -153,6 +174,12 @@ impl Tuning {
                 "memory" => false,
                 other => return Err(format!("PROXYDB_SQLITE_TEMP_STORE must be file or memory, not {other:?}")),
             };
+        }
+        if let Some(v) = num(&get, "PROXYDB_SQLITE_READERS")? {
+            t.sqlite.readers = v;
+        }
+        if let Some(v) = num(&get, "PROXYDB_SQLITE_READER_CACHE_KB")? {
+            t.sqlite.reader_cache_kb = v;
         }
         if let Some(v) = num(&get, "PROXYDB_SQLITE_THREADS")? {
             t.sqlite.threads = v;
