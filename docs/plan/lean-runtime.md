@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14. Nothing below is built except §0. Phase R (§2a) comes before L0.
+Status: plan, 2026-12-14; decisions D1–D9 answered the same day (§3). Nothing below is built except §0. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -86,23 +86,48 @@ small node survives a bad minute, so they come first (phase **R**).
 | **A commit whose connection dies has an unknown outcome** | both engines' `commit`, and the client↔proxydb link | the caller gets `ERR_TX_COMMIT` or `Shutdown`, but the commit may have gone through. The client never resends a commit, which is correct, but nothing lets the caller find out what happened |
 | **CLAUDE.md is out of date** | "A libsql `Transaction` does not roll back on drop" | with libsql 0.9.30 local connections it does, through that `unwrap`. Explicit commit/rollback is still the rule, because it is what avoids the panic |
 
-## 3. Decisions (proposed; confirm or change)
+## 3. Decisions (answered 2026-12-14)
 
-- **D1. Budgets.** The targets in the table above.
+- **D1. Budgets.** `small` = 0.5 vCPU / 128 MiB, holding the load in the
+  table above. 0.25 vCPU / 64 MiB stays a stretch goal. *(Q3: accepted as
+  proposed.)*
 - **D2. Profiles, not a hundred knobs.** `PROXYDB_PROFILE=small|standard`
   (default `standard`, which keeps today's behaviour) sets the defaults in
   §8. Every individual variable still overrides its profile.
 - **D3. Refuse rather than die.** A result over the cap, a frame over the
   cap, or a full queue is an error under an **existing** prefix (`ERR_SQL`,
-  `ERR_VALIDATION`) with a plain sentence. No new `ERR_*` prefix, so
-  works-core's error classification stays as it is.
-- **D4. Keep libsql for now.** The other choice is `rusqlite` (bundled
-  SQLite): a sync API that suits `spawn_blocking`, and `prepare_cached`
-  built in. That swap is its own decision (open question Q2). L3 works
-  with either.
-- **D5. Readers are opt-in per profile until they're proven.** `standard`
-  starts with `PROXYDB_SQLITE_READERS=0` (today's single connection) and
-  flips to 2 after a soak.
+  `ERR_VALIDATION`, `ERR_DB_CONNECT`) with a plain sentence. No new `ERR_*`
+  prefix, so works-core's error classification stays as it is.
+- **D4. Swap libsql's async wrapper for the rusqlite API, on libsql's C
+  core.** *(Q2: swap.)* The swap is part of L3. **It must be
+  `libsql-rusqlite`** (the rusqlite fork linked against `libsql-ffi`,
+  already in our dependency tree), **not stock `rusqlite`**. works-core's
+  knowledge search uses libsql's vector type, functions and vector index
+  on SQLite tenants (`service/knowledge/search.rs`, migration
+  `0167_knw_ann.sql`, `tests/sqlite_search.rs`). Stock SQLite can't run
+  those, and can't even open a file that holds a `libsql_vector_idx`. What
+  we gain is the same file format, a sync API for the blocking pool,
+  `prepare_cached`, and `set_drop_behavior` control (§2a: no panicking
+  drop). The sqlite_search and migrate tests are the gate.
+- **D5. Readers are opt-in until they're proven.** `standard` starts with
+  `PROXYDB_SQLITE_READERS=0` (today's single connection) and flips to 2
+  after a soak on the stack. `small` gets 2 from the start. *(D5: accepted.)*
+- **D6. Multi-connection means all four.** *(Q1.)* Readers per SQLite
+  tenant (L4), several client channels (L5), several Postgres clusters
+  (L6), and **a tenant's data on an external Postgres server** (L7, §7a).
+- **D7. External databases hold tenant data, on Postgres first.** A
+  customer's own Postgres server holds that tenant's whole works-core
+  database: a third place a tenant can live, beside our SQLite files and
+  our Postgres. It is not a read-only data source. MySQL and SQL Server
+  are not planned. *(External DB questions.)*
+- **D8. A lite image.** *(Q4: yes.)* `proxydb:<ver>-lite` is built with
+  the Cargo feature `postgres` off, for self-hosted nodes that only hold
+  SQLite tenants. L2 makes `postgres` a feature; CI and the release build
+  both images.
+- **D9. A commit key for batches only.** *(Q5.)* `execute_batch` can carry
+  an idempotency key, and `commit_status(tenant, key)` says whether that
+  batch landed. Interactive transactions keep the never-resend rule.
+  Phase C.
 
 ## 4. Phases
 
@@ -149,8 +174,8 @@ only, and no `ERR_*` text changes.
 - [ ] **State the commit-outcome rule.** In CLAUDE.md and on
       `client::Tx::commit`: a commit that errors with `ERR_TX_COMMIT` or a
       transport error may have been applied, so never resend it; read
-      something back to find out. Q5 asks whether proxydb should answer
-      that question itself.
+      something back to find out. Batches get a checkable answer in
+      phase C (D9); interactive transactions keep this rule.
 - [ ] Fix the CLAUDE.md line on libsql's drop behaviour (table above).
 
 ### L0: measure first (nothing changes for callers)
@@ -223,25 +248,44 @@ only, and no `ERR_*` text changes.
       poll means more fenced reads fall back to the primary; it never
       returns a stale read.
 - [ ] RPC spans at `debug` level (or `skip_all`) if L0 shows they cost.
+- [ ] **Lite image (D8).** A Cargo feature `postgres` (default on, inside
+      `server`) gates `engine/postgres.rs`, the registry's Postgres side,
+      the migrate binary and their dependencies. `PROXYDB_ENGINES=postgres`
+      on a lite build refuses to boot with a plain message. The Dockerfile
+      takes a build argument `FEATURES`; the release builds and pushes
+      `:<ver>` and `:<ver>-lite`. `cargo test --no-default-features
+      --features server` runs in the suite so the gate can't rot. L0's
+      bench records the RSS and binary-size difference.
 - [ ] `PROXYDB_WORKER_THREADS` (default: `available_parallelism`, which
       respects cgroup quotas). `max_blocking_threads` comes from L3's
       connection cap instead of tokio's default of 512.
 
-### L3: SQLite off the async workers
+### L3: SQLite off the async workers, on libsql-rusqlite (D4)
 
+- [ ] Swap `libsql` (the async wrapper) for `libsql-rusqlite`. The pinned
+      versions must share the same `libsql-ffi`, so the C core and the file
+      format don't change. Open each connection with
+      `Connection::open_with_flags`, apply the same PRAGMAs, and set every
+      transaction to an explicit drop behaviour (no panicking rollback,
+      §2a). `ProxyValue` ↔ `rusqlite::types::Value` mapping keeps today's
+      Decimal → REAL rule.
+- [ ] Gate: `tests/sqlite_search.rs` (FTS5, vector type, functions, vector
+      index, shadow-table names), `tests/migrate.rs`, `tests/snapshots.rs`,
+      and works-core's `proxydb_backend` test against a local checkout.
+      Then open a copy of every stack tenant file read-only and run
+      `PRAGMA integrity_check` (on copies only: never the live files).
 - [ ] Every SQLite call (open, query/execute/batch/script, the tx steps,
       snapshot `VACUUM INTO`, checkpoints) runs in `spawn_blocking`. The
       whole statement runs inside the closure, including collecting its
       rows, so nothing crosses the thread boundary but the `ResultSet`.
       libsql's local futures finish without ever yielding, so
-      `futures::executor::block_on` inside the closure is cheap. With
-      `rusqlite` (Q2) the closure is plain sync code.
+      With rusqlite (D4) the closure is plain sync code.
 - [ ] The blocking pool is bounded: `max_blocking_threads` =
       `PROXYDB_SQLITE_MAX_OPEN` + 4. One connection is used by only one
       thread at a time anyway (the tenant mutex), so more threads than
       connections buy nothing.
-- [ ] A per-connection statement cache (an LRU of `PROXYDB_SQLITE_STMT_CACHE`,
-      default 64, `small` 32), dropped when the connection is. Schema
+- [ ] rusqlite's `prepare_cached` per connection, capacity
+      `PROXYDB_SQLITE_STMT_CACHE` (default 64, `small` 32). Schema
       changes (`execute_script`) clear that tenant's cache.
 - [ ] Test: a deliberately slow tenant query (a recursive CTE) doesn't hold
       up another tenant's requests on a `worker_threads = 1` runtime.
@@ -254,7 +298,35 @@ only, and no `ERR_*` text changes.
 
 - [ ] As designed in §6. Client library only; consumers bump their `rev`.
 
-### L6: several Postgres clusters (only if Q1 says yes, §7)
+### C: a commit key for batches (D9)
+
+- [ ] Appended to the trait (never inserted; mirror it in
+      `sample/client/client.rs`): `execute_batch_keyed(tenant, statements,
+      key)` and `commit_status(tenant, key) -> CommitStatus { Committed {
+      at_ms } | Unknown }`. `execute_batch` itself stays as it is.
+- [ ] The key is written to `_proxydb_commits (key TEXT PRIMARY KEY,
+      at_ms INTEGER)` as the **last statement inside the batch's own
+      transaction**, so it exists exactly when the batch committed. The
+      table is created on first use, on both engines, and `migrate`'s
+      table copy skips it. If a key is used twice, the second batch fails
+      with `ERR_SQL` and its rows are not written: a resend after an
+      unknown outcome can't apply the batch twice.
+- [ ] A sweep deletes keys older than `PROXYDB_COMMIT_KEY_TTL_HOURS` (24).
+      `commit_status` answers `Unknown` for a key it never saw *or* has
+      already pruned, and says so in its doc comment.
+- [ ] Client: `ProxyClient::batch_keyed` makes a key (UUID v4). On a
+      transport error it asks `commit_status` once the channel is back,
+      and returns either the result or a clear "did not commit".
+- [ ] works-core adopts it where an atomic batch must not run twice
+      (journal posting, document numbering). That is works-core's own
+      change, after this rev ships.
+- [ ] Tests: the key appears only on commit; a failed batch leaves no key;
+      a duplicate key refuses the resend; pruning; a lost response
+      resolved through `commit_status`.
+
+### L6: several Postgres clusters (§7)
+
+### L7: a tenant on an external Postgres server (§7a)
 
 ## 5. Multi-connection SQLite: readers beside the writer
 
@@ -319,7 +391,7 @@ task, and one large result delays every call queued behind it
 - This matters on multi-core hosts. On `small`, k stays 1: one more TLS
   session costs buffers and buys no parallelism on half a core.
 
-## 7. Several Postgres clusters (optional, Q1)
+## 7. Several Postgres clusters (L6, D6)
 
 Today: one `PROXYDB_PG_PRIMARY_URL` plus its replicas. For more tenants
 than one primary can hold, or to place a tenant near its region:
@@ -338,7 +410,64 @@ than one primary can hold, or to place a tenant near its region:
   shrinks them, so a configured but idle cluster costs nothing.
 
 This is the largest phase, and it touches the registry schema and
-works-admin's move UI. **Decide whether it's needed before starting it.**
+works-admin's move UI. In scope (D6). L7 builds on it.
+
+## 7a. A tenant on an external Postgres server (L7, D7)
+
+A customer runs their own Postgres, and that tenant's works-core database
+lives there: our application, their server. It is a cluster we don't
+manage, so it differs from L6's clusters in what we may assume:
+
+| | Our cluster (L6) | External (L7) |
+|---|---|---|
+| Privileges | superuser-ish: `CREATE ROLE`, schemas, `proxydb_fn`, pgvector | **one login, owner of one database**, maybe nothing more |
+| Tenants on it | many, one schema and role each | **one** (D7: their data on their server) |
+| Network | private, low latency | the internet: **TLS required and verified**, latency counted |
+| Replicas | ours, polled | none assumed; reads go to the primary |
+| Availability | ours to fix | theirs: it can go away, and only that tenant may be affected |
+
+Design:
+
+- **Registration.** A works-admin call (admin caller only) takes a
+  connection URL, a CA (or `verify-full` against public roots), and the
+  tenant. proxydb checks it before saving: TLS verifies, the login can
+  create a schema in its database, the server is Postgres ≥ 14, and
+  whether pgvector is present (without it, knowledge search on that
+  tenant is turned off, as when `PROXYDB_REQUIRE_PGVECTOR` is off). The
+  check's report goes back to works-admin.
+- **Isolation without `CREATE ROLE`.** The tenant's schema is created in
+  *their* database and owned by their login. `SET LOCAL ROLE` is skipped:
+  the login is the only user in the database, so there's no other tenant
+  to wall off. `search_path` and the advisory-lock-per-write rule (single
+  writer, §7 of `postgres.md`) stay. `proxydb_fn` helpers are created in
+  that schema, or in `proxydb_fn` if the login may create it.
+- **TLS.** The pools use `tokio_postgres::NoTls` today. External clusters
+  connect with `tokio-postgres-rustls` (already a dependency), and plain
+  text is refused. Our own clusters can take the same option.
+- **Secrets.** The registry row doesn't hold the password in clear. It
+  holds the URL without credentials plus a ciphertext sealed with
+  `PROXYDB_SECRET_KEY` (AES-GCM), or a reference to a mounted secret file.
+  Rotating it is another works-admin call. Secrets never appear in logs or
+  in `tenant_info`.
+- **Small footprint.** One pool per external tenant, `max` 2–4,
+  `min_idle` 0, reaped by L1's idle reaper. An external tenant idle for a
+  day costs nothing.
+- **Failure stays with that tenant.** The checkout timeout from phase R,
+  plus a per-cluster circuit breaker: after N connect failures in a row,
+  requests fail fast with `ERR_DB_CONNECT external database unreachable`
+  for a back-off period. One customer's dead server never ties up the
+  shared runtime or another tenant's pool.
+- **Getting there and back.** Moving a tenant onto or off an external
+  server uses the `engine_migrate` job (SQLite → pg, or pg → pg from L6),
+  with its read-only window and verification report. Moving *off* is how a
+  customer leaves, or comes back to us.
+- **What proxydb can't promise.** Backups, point-in-time recovery, and
+  upgrades of their server are the customer's. works-admin shows the
+  tenant as external, and the snapshot sweep skips it.
+
+Open: whether works-account's plans/entitlements must allow it (a
+"bring your own database" plan), and who supports a slow external
+server. Both are product decisions, recorded as Q6.
 
 ## 8. Configuration
 
@@ -348,6 +477,8 @@ works-admin's move UI. **Decide whether it's needed before starting it.**
 | `PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS` | 10 | 10 | R |
 | `PROXYDB_MAX_HANDSHAKES` | 64 | 16 | R |
 | `PROXYDB_PG_CHECKOUT_TIMEOUT_MS` | 5000 | 5000 | R |
+| `PROXYDB_COMMIT_KEY_TTL_HOURS` | 24 | 24 | C |
+| `PROXYDB_SECRET_KEY` | — (required once an external tenant exists) | — | L7 |
 | `PROXYDB_SQLITE_CACHE_KB` | 20000 | 2000 | L1 |
 | `PROXYDB_SQLITE_HEAP_MB` | 0 (off) | 48 | L1 |
 | `PROXYDB_SQLITE_MAX_OPEN` | 512 | 32 | L1 |
@@ -393,25 +524,11 @@ works-admin's move UI. **Decide whether it's needed before starting it.**
   works-server, works-consumer, works-agent, works-admin, works-payment,
   works-auction, works-storefront and works-core all move to the same `rev`.
 
-## Open questions
+## Questions
 
-- **Q1.** By "multi connection databases", did you mean readers per tenant
-  (§5), several client channels (§6), several Postgres clusters (§7), or
-  something else, such as reaching *external* databases (MySQL, another
-  Postgres) through proxydb? §5 and §6 are planned; §7 waits on your
-  answer; external databases aren't planned.
-- **Q2.** Swap libsql for rusqlite (D4)? It gives a smaller binary,
-  `prepare_cached`, and a sync API that suits L3. It costs a bigger diff,
-  and we'd have to re-check FTS5 and every libsql-specific behaviour the
-  tests depend on (`tests/sqlite_search.rs`).
-- **Q3.** Is 128 MiB the right `small` budget, or should works-n0's real
-  limit set it?
-- **Q4.** Should a sqlite-only build (Cargo feature `postgres` off) ship as
-  a separate, smaller image for self-hosted nodes that never run Postgres?
-- **Q5.** Should a commit with an unknown outcome become checkable? The
-  caller passes a key with `commit_transaction`; proxydb writes it to a
-  `_proxydb_commits` table inside the same transaction; and a new method,
-  appended to the trait, `commit_status(tenant, key)`, says whether it
-  landed. It costs one row per commit, a pruning sweep, and a contract
-  addition that every consumer has to adopt. Without it, callers keep
-  reading back business rows to find out, as they do today.
+Q1–Q5 were answered on 2026-12-14 and are recorded as D1–D9 in §3.
+
+- **Q6.** External tenants (L7): does works-account sell this as a plan
+  (bring your own database), and who supports a customer whose own server
+  is slow or down? proxydb isolates the failure, but the customer sees
+  their business unavailable.
