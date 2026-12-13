@@ -289,7 +289,12 @@ async fn collect_result_set(mut rows: libsql::Rows) -> Result<ResultSet, String>
     let mut result_rows = Vec::new();
     let mut is_first = true;
 
-    while let Ok(Some(row)) = rows.next().await {
+    // An error while stepping is the statement's own failure: a constraint
+    // hit by an INSERT, a trigger's RAISE, a runtime error mid-scan. libsql
+    // runs nothing until the first `next()`, so ending the loop on it (as
+    // `while let Ok(Some(row))` did) answered a failed write with an empty
+    // success, and a batch went on to commit the statements around it.
+    while let Some(row) = rows.next().await.map_err(|e| format!("{ERR_SQL}{e}"))? {
         let col_count = row.column_count() as usize;
 
         // Extract column names ONLY on the first row
