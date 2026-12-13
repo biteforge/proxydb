@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C, L4. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C, L4, L5. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -450,7 +450,25 @@ vCPU, with a worse write tail (`docs/bench.md`).
 
 ### L5: more than one channel per client (§6)
 
-- [ ] As designed in §6. Client library only; consumers bump their `rev`.
+- [x] As designed in §6. Client library only; consumers bump their `rev` (waits for these PRs to merge).
+
+Done 2026-12-14, with these changes from §6:
+- `Connection::connect_pool(addr, tls, k)`; `connect` is `k = 1`, so
+  works-server's call is unchanged. Calls take a `Leased` client (counted
+  busy until dropped) through `Connection::lease`; `client()` still hands
+  out a plain `DatabaseProxyClient`.
+- An interactive `Transaction` stays on the channel it began on. The
+  server would let it move (`tx_sessions` is global, and a test commits
+  on another channel than the one that began it), but nothing gains from
+  moving it.
+- When every channel is down, a call waits (up to 15 s) for the first to
+  come back. The wait needs no futures crate in the client-only build.
+
+Tests (`tests/channel_pool.rs`): three slow reads land one per channel
+(`[1, 1, 1]`; picking the first live channel instead gives `[3, 0, 0]`);
+with one channel down and undialable, 20 writes go through the other at
+once, and the dead one redials when it may; with every channel down a
+call waits for a redial; a transaction moves between channels.
 
 ### C: a commit key for batches (D9)
 

@@ -107,9 +107,15 @@ tx.commit().await?; // or tx.rollback().await?
 
 `Row::get(column)`/`Row::column(index)` read a `&ProxyValue` out of a row by name or position (use its `as_i64()`/`as_f64()`/`as_text()`/`as_blob()`/`is_null()` accessors to unwrap the concrete type) — there's no generic `FromRow`/typed deserialization beyond `ProxyValue` itself (that's sqlx's derive-macro territory, out of scope here). `Transaction` mirrors `ProxyClient`'s `query`/`select`/`get`/`execute` methods but runs them inside the open transaction via `tx_query`/`tx_execute`; `commit`/`rollback` consume the `Transaction` by value. See `sample/client/transaction_example.rs` for a full worked example, including the locking tradeoff described above.
 
+A long-running service should use `proxydb::client::Connection` instead of `connect_mtls`: it redials after a proxydb restart, and `ProxyClient::on(&connection, tenant)` binds to it. `Connection::connect_pool(addr, &tls, k)` keeps `k` channels and sends each call to the least busy one, so one large result doesn't hold up every other call (worth it on a multi-core host).
+
+For an atomic batch that must not apply twice, `client.batch_keyed(statements)` records a commit key in the batch's own transaction. If the answer is lost with the channel, it asks proxydb whether the batch committed, and returns `KeyedBatch::CommittedResultsLost` or an error saying it did not (then it is safe to send again).
+
 ## Cargo features
 
 - `server` (**on by default**) — the `ProxyServer` implementation and its dependencies (`libsql-rusqlite`, `dashmap`, `axum`, `uuid`, `metrics`, `metrics-exporter-prometheus`). Needed to build `proxydb-server` (and this repo's own binaries/tests).
+- `postgres` (**on by default**) — the Postgres engine, its registry, engine moves and `proxydb-migrate`. Build without it (`--no-default-features --features server`) for the lite, SQLite-only server.
+- `mimalloc` (off) — mimalloc as the server's allocator.
 - A client-only consumer (e.g. `books-core`, over a git dependency) should depend on this crate with `default-features = false`: it gets the `DatabaseProxy` trait, the `ProxyValue`/`ResultSet`/`BatchResult`/`ExecuteResult` wire types, the error-prefix constants, `validate_tenant_id`, and the `proxydb::client` ergonomic wrapper — without pulling in the server's dependency tree at all.
 
 ## Security: mTLS is required
