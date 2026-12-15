@@ -1,4 +1,5 @@
 pub mod limits;
+pub mod listen;
 // ---------------------------------------------------------
 // Server implementation
 // ---------------------------------------------------------
@@ -194,6 +195,16 @@ impl ProxyServer {
 
     pub fn with_access_policy(mut self, policy: AccessPolicy) -> Self {
         self.access = Arc::new(policy);
+        self
+    }
+
+    /// How long a Postgres request waits for a pooled connection before it
+    /// is refused (`PROXYDB_PG_CHECKOUT_TIMEOUT_MS`; default 5 s). No effect
+    /// without the Postgres engine.
+    pub fn with_pg_checkout_timeout(self, timeout: Duration) -> Self {
+        if let Some(pg) = &self.postgres {
+            pg.set_checkout_timeout(timeout);
+        }
         self
     }
 
@@ -496,6 +507,11 @@ impl DatabaseProxy for ProxyServer {
     ) -> Result<ResultSet, String> {
         let start = Instant::now();
         let result = async {
+            // How the panic-isolation test makes one request panic.
+            #[cfg(test)]
+            if sql == PANIC_FOR_TEST {
+                panic!("a request panicked on purpose");
+            }
             self.check_limits(&sql)?;
             let (t, engine) = self.engine_for_access(&tenant_id, Access::Read(&sql)).await?;
             engine.query(&t, &sql, &params).await
@@ -853,9 +869,17 @@ impl DatabaseProxy for ProxyServer {
 /// request simply waits for the lock while the transaction's own calls
 /// (which never take the tenant lock) run to commit.
 ///
+/// Each request runs in its own task, so a panic fails that one request
+/// instead of unwinding through every connection into `main` and ending
+/// the process. A panicked request sends no response: its caller waits
+/// for its deadline, and `proxydb_request_panics_total` counts it. tarpc
+/// enforces the deadline inside the request future, so that moves into the
+/// task with it.
+///
 /// Awaiting the returned future drains the channel: it resolves once the
 /// client disconnects and every in-flight request has finished, which is
-/// what graceful shutdown relies on.
+/// what graceful shutdown relies on. Dropping it (the shutdown grace has run
+/// out) aborts the requests still running, as before they were tasks.
 pub async fn serve_connection<T>(
     channel: tarpc::server::BaseChannel<DatabaseProxyRequest, DatabaseProxyResponse, T>,
     server: ProxyServer,
@@ -868,6 +892,56 @@ pub async fn serve_connection<T>(
     use tarpc::server::Channel as _;
     channel
         .execute(server.serve())
-        .for_each_concurrent(None, |request| request)
+        .for_each_concurrent(None, |request| async move {
+            let mut task = AbortOnDrop(tokio::spawn(request));
+            if let Err(e) = (&mut task.0).await {
+                if e.is_panic() {
+                    metrics::counter!("proxydb_request_panics_total").increment(1);
+                    tracing::error!(error = %e, "a request panicked; it gets no response, and the server carries on");
+                }
+            }
+        })
         .await;
+}
+
+// A spawned request outlives the future that awaits it unless it is
+// aborted: this keeps "dropping the connection cancels its requests".
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(test)]
+const PANIC_FOR_TEST: &str = "-- proxydb test: panic";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DatabaseProxy as _, DatabaseProxyClient};
+    use tarpc::{client, server::BaseChannel};
+
+    #[tokio::test]
+    async fn a_panicking_request_fails_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = ProxyServer::new(dir.path());
+        let (client_transport, server_transport) = tarpc::transport::channel::unbounded();
+        tokio::spawn(serve_connection(BaseChannel::with_defaults(server_transport), proxy));
+        let client = DatabaseProxyClient::new(client::Config::default(), client_transport).spawn();
+
+        let mut ctx = context::current();
+        ctx.deadline = Instant::now() + Duration::from_millis(300);
+        let lost = client.execute_query(ctx, "tenant".into(), PANIC_FOR_TEST.into(), vec![]).await;
+        assert!(lost.is_err(), "a panicked request gets no response: {lost:?}");
+
+        // The same channel, and the server behind it, still answer.
+        let rs = client
+            .execute_query(context::current(), "tenant".into(), "SELECT 1".into(), vec![])
+            .await
+            .expect("rpc call")
+            .expect("query");
+        assert_eq!(rs.rows.len(), 1);
+    }
 }

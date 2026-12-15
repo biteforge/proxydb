@@ -90,6 +90,9 @@ impl TenantEntry {
 pub(crate) struct SqliteEngine {
     data_dir: PathBuf,
     connection_cache: Arc<DashMap<String, Arc<TenantEntry>>>,
+    // What ends a transaction that must be undone. Always ROLLBACK, except
+    // in the unit tests that make it fail on purpose (see `end_tx`).
+    rollback_sql: &'static str,
 }
 
 impl SqliteEngine {
@@ -98,6 +101,7 @@ impl SqliteEngine {
         SqliteEngine {
             data_dir,
             connection_cache: Arc::new(DashMap::new()),
+            rollback_sql: "ROLLBACK",
         }
     }
 
@@ -238,25 +242,27 @@ impl SqliteEngine {
         Ok(new_conn)
     }
 
-    // Rolls back a failed batch. If rollback itself fails, the tenant's
-    // connection can no longer be trusted to be in a clean autocommit state,
-    // so it's evicted from the cache — the next request opens a fresh one.
+    // Rolls back a failed batch. If the rollback fails too, the connection
+    // may still be inside the transaction, so the tenant's state is reset:
+    // the next request opens a fresh connection (see `end_tx`).
+    #[allow(clippy::too_many_arguments)]
     async fn abort_batch(
         &self,
         tx: Transaction,
-        tenant_id: &str,
+        state: &mut TenantState,
         entry: &Arc<TenantEntry>,
+        tenant_id: &str,
         failed_index: usize,
         total: usize,
         stmt_err: String,
     ) -> Result<BatchResult, String> {
-        match tx.rollback().await {
-            Ok(()) => {
+        match end_tx(tx, self.rollback_sql, self.rollback_sql).await {
+            Ok(()) | Err((_, TxEnd::Clean)) => {
                 entry.touch();
                 Err(format!("{stmt_err} (statement {} of {total})", failed_index + 1))
             }
-            Err(rollback_err) => {
-                self.connection_cache.remove(tenant_id);
+            Err((_, TxEnd::Wedged(rollback_err))) => {
+                wedged(tenant_id, state, &rollback_err);
                 Err(format!(
                     "{stmt_err} (statement {} of {total}); Rollback Error: {rollback_err}",
                     failed_index + 1
@@ -264,6 +270,71 @@ impl SqliteEngine {
             }
         }
     }
+}
+
+// ---------------------------------------------------------
+// Ending a transaction
+// ---------------------------------------------------------
+// libsql's `Transaction::commit`/`rollback` consume the transaction, and when
+// the statement fails, dropping it runs libsql's own rollback with
+// `.unwrap()` (libsql 0.9.30 local/transaction.rs): a ROLLBACK that fails too
+// (disk full, an I/O error) panics. So proxydb sends COMMIT and ROLLBACK
+// itself, and lets the transaction drop only once the connection is back in
+// autocommit, where that Drop does nothing.
+pub(crate) enum TxEnd {
+    // The connection is back in autocommit: nothing of the transaction is
+    // left, and the connection can be used again.
+    Clean,
+    // The transaction could not be rolled back. It has been leaked rather
+    // than dropped (dropping it would panic), and the connection must not be
+    // used again. Carries the last rollback error.
+    Wedged(String),
+}
+
+const ROLLBACK_ATTEMPTS: u32 = 3;
+
+// Runs `sql` (COMMIT or ROLLBACK) to end `tx`. Ok when it succeeded. When it
+// failed, the error and whether the connection is clean: SQLite may already
+// have rolled back by itself (it does for some errors at COMMIT), otherwise
+// `rollback_sql` is tried a few times.
+pub(crate) async fn end_tx(tx: Transaction, sql: &str, rollback_sql: &str) -> Result<(), (String, TxEnd)> {
+    let first = tx.execute(sql, ()).await;
+    if tx.is_autocommit() {
+        return first.map(|_| ()).map_err(|e| (e.to_string(), TxEnd::Clean));
+    }
+    let err = match first {
+        Ok(_) => format!("the transaction is still open after {sql}"),
+        Err(e) => e.to_string(),
+    };
+    let mut last = String::new();
+    for attempt in 0..ROLLBACK_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+        }
+        match tx.execute(rollback_sql, ()).await {
+            Ok(_) if tx.is_autocommit() => return Err((err, TxEnd::Clean)),
+            Ok(_) => last = "the transaction is still open after ROLLBACK".into(),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    std::mem::forget(tx);
+    Err((err, TxEnd::Wedged(last)))
+}
+
+// A tenant whose transaction could not be rolled back: its connection is
+// dropped from the cache entry, so the next request opens a new one. The
+// leaked transaction still holds the file's write lock until the process
+// restarts, so writes to this tenant fail with a busy error until then:
+// loud, and confined to one tenant, where the panic took down every tenant.
+fn wedged(tenant_id: &str, state: &mut TenantState, rollback_err: &str) {
+    *state = TenantState::Empty;
+    metrics::counter!("proxydb_sqlite_wedged_total").increment(1);
+    tracing::error!(
+        tenant_id,
+        error = rollback_err,
+        "a transaction could not be rolled back; its connection is abandoned and writes to this tenant \
+         will fail until proxydb restarts"
+    );
 }
 
 // Runs a PRAGMA via `query` rather than `execute`: several PRAGMAs (e.g.
@@ -392,11 +463,15 @@ impl Engine for SqliteEngine {
         }
 
         if let Some((i, stmt_err)) = failure {
-            return self.abort_batch(tx, tenant_id, &entry, i, n, stmt_err).await;
+            return self.abort_batch(tx, &mut guard, &entry, tenant_id, i, n, stmt_err).await;
         }
 
-        if let Err(e) = tx.commit().await {
+        if let Err((e, end)) = end_tx(tx, "COMMIT", self.rollback_sql).await {
             tracing::error!(error = %e, "batch commit failed after all statements succeeded");
+            if let TxEnd::Wedged(rollback_err) = end {
+                wedged(tenant_id, &mut guard, &rollback_err);
+                return Err(format!("{ERR_TX_COMMIT}{e}; Rollback Error: {rollback_err}"));
+            }
             return Err(format!("{ERR_TX_COMMIT}{e}"));
         }
 
@@ -432,7 +507,12 @@ impl Engine for SqliteEngine {
             .map_err(|e| format!("{ERR_TX_BEGIN}{e}"))?;
 
         entry.touch();
-        Ok(Box::new(SqliteTx { tx, _tenant_guard: guard }))
+        Ok(Box::new(SqliteTx {
+            tx,
+            tenant_id: tenant_id.to_string(),
+            rollback_sql: self.rollback_sql,
+            tenant_guard: guard,
+        }))
     }
 }
 
@@ -442,7 +522,26 @@ impl Engine for SqliteEngine {
 // the guard that protects it.
 struct SqliteTx {
     tx: Transaction,
-    _tenant_guard: OwnedMutexGuard<TenantState>,
+    tenant_id: String,
+    rollback_sql: &'static str,
+    tenant_guard: OwnedMutexGuard<TenantState>,
+}
+
+impl SqliteTx {
+    // Ends the transaction with `sql`. When it could not be rolled back, the
+    // tenant's connection is abandoned under the lock this transaction holds,
+    // before that lock is released.
+    async fn end(self, sql: &str, prefix: &str) -> Result<(), String> {
+        let SqliteTx { tx, tenant_id, rollback_sql, mut tenant_guard } = self;
+        match end_tx(tx, sql, rollback_sql).await {
+            Ok(()) => Ok(()),
+            Err((e, TxEnd::Clean)) => Err(format!("{prefix}{e}")),
+            Err((e, TxEnd::Wedged(rollback_err))) => {
+                wedged(&tenant_id, &mut tenant_guard, &rollback_err);
+                Err(format!("{prefix}{e}; Rollback Error: {rollback_err}"))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -469,12 +568,110 @@ impl EngineTx for SqliteTx {
     }
 
     async fn commit(self: Box<Self>) -> Result<(), String> {
-        let SqliteTx { tx, _tenant_guard } = *self;
-        tx.commit().await.map_err(|e| format!("{ERR_TX_COMMIT}{e}"))
+        (*self).end("COMMIT", ERR_TX_COMMIT).await
     }
 
     async fn rollback(self: Box<Self>) -> Result<(), String> {
-        let SqliteTx { tx, _tenant_guard } = *self;
-        tx.rollback().await.map_err(|e| format!("{ERR_TX_ROLLBACK}{e}"))
+        let sql = self.rollback_sql;
+        (*self).end(sql, ERR_TX_ROLLBACK).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Registry;
+
+    // An engine whose ROLLBACK always fails: the path a disk-full or I/O
+    // error takes, which libsql's own rollback-on-drop turns into a panic.
+    fn engine_with_failing_rollback(dir: &Path) -> SqliteEngine {
+        SqliteEngine { rollback_sql: "ROLLBACK TO no_such_savepoint", ..SqliteEngine::new(dir.to_path_buf()) }
+    }
+
+    async fn setup(engine: &SqliteEngine, t: &TenantRef) {
+        engine.script(t, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE);").await.unwrap();
+    }
+
+    async fn count(engine: &SqliteEngine, t: &TenantRef) -> i64 {
+        let rs = engine.query(t, "SELECT count(*) FROM t", &[]).await.unwrap();
+        match rs.rows[0][0] {
+            ProxyValue::Integer(n) => n,
+            ref other => panic!("count is {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rollback_that_fails_abandons_the_connection_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with_failing_rollback(dir.path());
+        let t = Registry::sqlite_ref("tenant");
+        setup(&engine, &t).await;
+
+        let tx = engine.begin(&t).await.unwrap();
+        tx.execute("INSERT INTO t (name) VALUES ('uncommitted')", &[]).await.unwrap();
+        let err = tx.rollback().await.expect_err("the rollback is made to fail");
+        assert!(err.starts_with(ERR_TX_ROLLBACK) && err.contains("Rollback Error"), "{err}");
+
+        // A fresh connection, which never sees the abandoned transaction's row.
+        assert_eq!(count(&engine, &t).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_whose_rollback_fails_reports_it_and_the_tenant_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with_failing_rollback(dir.path());
+        let t = Registry::sqlite_ref("tenant");
+        setup(&engine, &t).await;
+
+        let err = engine
+            .batch(
+                &t,
+                &[
+                    ("INSERT INTO t (name) VALUES ('a')".into(), vec![]),
+                    ("INSERT INTO t (name) VALUES ('a')".into(), vec![]),
+                ],
+            )
+            .await
+            .expect_err("the duplicate fails the batch");
+        assert!(err.contains("UNIQUE") && err.contains("Rollback Error"), "{err}");
+        assert_eq!(count(&engine, &t).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_fails_leaves_the_tenant_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SqliteEngine::new(dir.path().to_path_buf());
+        let t = Registry::sqlite_ref("tenant");
+        // A deferred foreign key is checked only at COMMIT, so COMMIT fails
+        // and SQLite leaves the transaction open for us to roll back.
+        engine
+            .script(
+                &t,
+                "CREATE TABLE p (id INTEGER PRIMARY KEY);
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE,
+                                 p INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);",
+            )
+            .await
+            .unwrap();
+
+        let tx = engine.begin(&t).await.unwrap();
+        tx.execute("INSERT INTO t (name, p) VALUES ('orphan', 99)", &[]).await.unwrap();
+        let err = tx.commit().await.expect_err("the deferred foreign key fails the commit");
+        assert!(err.starts_with(ERR_TX_COMMIT) && err.contains("FOREIGN KEY"), "{err}");
+        assert!(!err.contains("Rollback Error"), "the rollback should have worked: {err}");
+
+        let err = engine
+            .batch(&t, &[("INSERT INTO t (name, p) VALUES ('orphan', 99)".into(), vec![])])
+            .await
+            .expect_err("same at a batch's commit");
+        assert!(err.starts_with(ERR_TX_COMMIT), "{err}");
+
+        // Clean: nothing landed, and the same connection writes and commits.
+        assert_eq!(count(&engine, &t).await, 0);
+        engine.execute(&t, "INSERT INTO t (name) VALUES ('fine')", &[]).await.unwrap();
+        let tx = engine.begin(&t).await.unwrap();
+        tx.execute("INSERT INTO t (name) VALUES ('fine too')", &[]).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(count(&engine, &t).await, 2);
     }
 }

@@ -78,8 +78,10 @@ impl ReadRouting {
 
 /// Builds the primary pool. Every connection starts in UTC with the
 /// timeouts set, and is reset on its way back into use.
+/// At least two connections: provisioning a tenant holds two at once, so a
+/// pool of one waits on itself forever.
 pub fn primary_pool(s: &PgSettings) -> Result<Pool, String> {
-    pool_for(&s.primary_url, s.write_pool_max, s)
+    pool_for(&s.primary_url, s.write_pool_max.max(2), s)
 }
 
 fn pool_for(url: &str, max: usize, s: &PgSettings) -> Result<Pool, String> {
@@ -177,7 +179,14 @@ pub(crate) struct PostgresEngine {
     max_lag_ms: u64,
     read_timeout: Duration,
     fences: Arc<Fences>,
+    // How long a request waits for its tenant permit and a pooled
+    // connection together (ms), before it is refused (lean-runtime phase R).
+    checkout_timeout_ms: AtomicU64,
 }
+
+/// The default wait for a pooled connection: under the 10 s a tarpc caller
+/// waits by default, so the caller hears why from proxydb, not a deadline.
+pub const DEFAULT_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl PostgresEngine {
     pub(crate) fn new(pool: Pool, settings: &PgSettings) -> Result<Self, String> {
@@ -215,11 +224,16 @@ impl PostgresEngine {
             max_lag_ms: settings.max_replica_lag_ms,
             read_timeout: Duration::from_millis(settings.replica_read_timeout_ms.max(1)),
             fences,
+            checkout_timeout_ms: AtomicU64::new(DEFAULT_CHECKOUT_TIMEOUT.as_millis() as u64),
         })
     }
 
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn set_checkout_timeout(&self, timeout: Duration) {
+        self.checkout_timeout_ms.store(timeout.as_millis().max(1) as u64, Ordering::Relaxed);
     }
 
     fn fenced(&self) -> bool {
@@ -257,14 +271,38 @@ impl PostgresEngine {
 
     // One tenant may hold at most `tenant_concurrency` connections, so a busy
     // tenant cannot take the whole shared pool.
+    // Waiting for both is bounded: past the timeout the request is refused
+    // with `ERR_DB_CONNECT`, saying which of the two it was waiting for.
     async fn checkout(&self, t: &TenantRef) -> Result<Lease, String> {
         let sem = self
             .tenant_permits
             .entry(t.id.clone())
             .or_insert_with(|| Arc::new(Semaphore::new(self.tenant_concurrency)))
             .clone();
-        let permit = sem.acquire_owned().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-        let client = self.pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let timeout_ms = self.checkout_timeout_ms.load(Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let permit = match tokio::time::timeout_at(deadline, sem.acquire_owned()).await {
+            Ok(permit) => permit.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?,
+            Err(_) => {
+                metrics::counter!("proxydb_pg_checkout_timeouts_total", "waiting_for" => "tenant").increment(1);
+                return Err(format!(
+                    "{ERR_DB_CONNECT}this tenant already has {} connections busy; none freed within {timeout_ms} ms",
+                    self.tenant_concurrency
+                ));
+            }
+        };
+        let client = match tokio::time::timeout_at(deadline, self.pool.get()).await {
+            Ok(client) => client.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?,
+            Err(_) => {
+                metrics::counter!("proxydb_pg_checkout_timeouts_total", "waiting_for" => "pool").increment(1);
+                let status = self.pool.status();
+                return Err(format!(
+                    "{ERR_DB_CONNECT}connection pool busy ({} of {} in use); none freed within {timeout_ms} ms",
+                    status.size.saturating_sub(status.available),
+                    status.max_size
+                ));
+            }
+        };
         Ok(Lease { client: Some(client), _permit: Some(permit), open: false })
     }
 

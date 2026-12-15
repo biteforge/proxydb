@@ -3,23 +3,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use futures::{future, prelude::*};
+use futures::prelude::*;
 use proxydb::ProxyServer;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tarpc::serde_transport;
-use tarpc::server;
-use tarpc::tokio_util::codec::length_delimited::LengthDelimitedCodec;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::{
-    self,
-    pki_types::{CertificateDer, PrivateKeyDer},
-    server::WebPkiClientVerifier,
-};
-use tokio_serde::formats::Bincode;
 
 // ---------------------------------------------------------
 // 1. Idle connection eviction
@@ -194,34 +185,6 @@ fn spawn_metrics_server(addr: SocketAddr, state: MetricsState) {
 // front of it, so encryption and authentication are both handled here: only
 // callers holding a certificate signed by the configured client CA can
 // complete a handshake at all.
-fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let data = std::fs::read(path).with_context(|| format!("reading TLS cert file {path}"))?;
-    let certs = rustls_pemfile::certs(&mut data.as_slice())
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| format!("parsing TLS cert file {path}"))?;
-    if certs.is_empty() {
-        anyhow::bail!("no certificates found in {path}");
-    }
-    Ok(certs)
-}
-
-fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let data = std::fs::read(path).with_context(|| format!("reading TLS key file {path}"))?;
-    let mut reader = data.as_slice();
-    loop {
-        match rustls_pemfile::read_one(&mut reader)
-            .with_context(|| format!("parsing TLS key file {path}"))?
-        {
-            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
-            None => break,
-            _ => continue,
-        }
-    }
-    anyhow::bail!("no private key found in {path}")
-}
-
 // ---------------------------------------------------------
 // Engines (docs/plan/postgres.md §3)
 // ---------------------------------------------------------
@@ -263,7 +226,10 @@ fn access_policy() -> proxydb::AccessPolicy {
 }
 
 async fn build_server() -> anyhow::Result<ProxyServer> {
-    Ok(build_engines().await?.with_access_policy(access_policy()))
+    Ok(build_engines()
+        .await?
+        .with_access_policy(access_policy())
+        .with_pg_checkout_timeout(Duration::from_millis(env_or("PROXYDB_PG_CHECKOUT_TIMEOUT_MS", 5000u64))))
 }
 
 async fn build_engines() -> anyhow::Result<ProxyServer> {
@@ -318,29 +284,8 @@ async fn build_engines() -> anyhow::Result<ProxyServer> {
 fn build_tls_acceptor() -> anyhow::Result<TlsAcceptor> {
     let cert_path = std::env::var("PROXYDB_TLS_CERT").context("PROXYDB_TLS_CERT must be set")?;
     let key_path = std::env::var("PROXYDB_TLS_KEY").context("PROXYDB_TLS_KEY must be set")?;
-    let client_ca_path =
-        std::env::var("PROXYDB_TLS_CLIENT_CA").context("PROXYDB_TLS_CLIENT_CA must be set")?;
-
-    let cert_chain = load_certs(&cert_path)?;
-    let key = load_private_key(&key_path)?;
-
-    let mut client_auth_roots = rustls::RootCertStore::empty();
-    for root in load_certs(&client_ca_path)? {
-        client_auth_roots
-            .add(root)
-            .context("adding client CA certificate to trust store")?;
-    }
-
-    let client_verifier = WebPkiClientVerifier::builder(client_auth_roots.into())
-        .build()
-        .map_err(|e| anyhow::anyhow!("failed to build client cert verifier: {e}"))?;
-
-    let config = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(client_verifier)
-        .with_single_cert(cert_chain, key)
-        .context("invalid TLS certificate/key pair")?;
-
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    let client_ca_path = std::env::var("PROXYDB_TLS_CLIENT_CA").context("PROXYDB_TLS_CLIENT_CA must be set")?;
+    proxydb::tls_acceptor(&cert_path, &key_path, &client_ca_path)
 }
 
 // ---------------------------------------------------------
@@ -438,62 +383,19 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_grace = Duration::from_secs(env_or("PROXYDB_SHUTDOWN_GRACE_SECS", 10));
     let (stopping_tx, mut stopping_rx) = tokio::sync::watch::channel(false);
 
-    let mut codec_builder = LengthDelimitedCodec::builder();
-    codec_builder.max_frame_length(usize::MAX);
     ready.store(true, Ordering::Relaxed);
 
-    // tarpc's own `serde_transport::tcp::listen` only speaks plaintext TCP,
-    // so the accept loop is built by hand here: accept a raw TCP connection,
-    // upgrade it to TLS (rejecting anything that fails the handshake or
-    // lacks a trusted client cert), then hand the resulting stream to the
-    // same length-delimited/Bincode framing tarpc would normally set up.
-    let serving = futures::stream::unfold(tcp_listener, |listener| async move {
-        Some((listener.accept().await, listener))
-    })
-    .filter_map(|r| {
-        future::ready(match r {
-            Ok((stream, _peer_addr)) => Some(stream),
-            Err(e) => {
-                tracing::warn!(error = %e, "dropped errored inbound TCP connection");
-                None
-            }
-        })
-    })
-    .then(|stream| {
-        let acceptor = tls_acceptor.clone();
-        async move {
-            match acceptor.accept(stream).await {
-                Ok(tls_stream) => {
-                    let caller = tls_stream.get_ref().1.peer_certificates().and_then(|c| c.first()).and_then(|c| proxydb::caller_identity(c.as_ref()));
-                    Some((tls_stream, caller))
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "dropped connection that failed TLS handshake");
-                    None
-                }
-            }
-        }
-    })
-    .filter_map(future::ready)
-    .map(|(tls_stream, caller)| {
-        let framed = codec_builder.new_framed(tls_stream);
-        let transport = serde_transport::new(framed, Bincode::default());
-        (server::BaseChannel::with_defaults(transport), caller)
-    })
-    // Stop accepting new channels once a shutdown signal fires; channels
-    // already accepted keep draining below, for at most the grace period.
-    .take_until({
+    let listen = proxydb::ListenOptions {
+        handshake_timeout: Duration::from_secs(env_or("PROXYDB_TLS_HANDSHAKE_TIMEOUT_SECS", 10u64).max(1)),
+        max_handshakes: env_or("PROXYDB_MAX_HANDSHAKES", 64usize),
+        ..proxydb::ListenOptions::default()
+    };
+    let serving = proxydb::serve_tls(tcp_listener, tls_acceptor, server_state.clone(), listen, {
         let ready = ready.clone();
         shutdown_signal().map(move |()| {
             ready.store(false, Ordering::Relaxed);
             let _ = stopping_tx.send(true);
         })
-    })
-    // Bound active channel handlers to avoid overload during bursts.
-    .for_each_concurrent(500, |(channel, caller)| {
-        // Concurrently within the connection, not one request at a time —
-        // see serve_connection for the deadlock the sequential form caused.
-        proxydb::serve_connection(channel, server_state.for_caller(caller))
     });
 
     // A client's channel is long-lived: works-server and the others keep one

@@ -350,6 +350,8 @@ pub use registry::{UnknownTenant, PGVECTOR_REQUIRED_ENV};
 pub use server::{caller_identity, serve_connection, AccessPolicy, ProxyServer};
 #[cfg(feature = "server")]
 pub use server::limits::WriteLimits;
+#[cfg(feature = "server")]
+pub use server::listen::{serve_tls, tls_acceptor, ListenOptions};
 
 #[cfg(test)]
 mod tests {
