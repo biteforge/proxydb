@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -306,20 +306,20 @@ refuses the 200 MB result. Read p99 is 45–63 ms against a 50 ms target
 
 ### L2: cheaper CPU per request
 
-- [ ] **mimalloc** as the global allocator (it builds static on musl). Bench
+- [x] **mimalloc** as the global allocator (it builds static on musl). Bench
       it against musl and jemalloc in L0's harness, and keep whichever is
       lower on CPU *and* on `memory.peak`.
-- [ ] `[profile.release]`: `lto = "fat"`, `codegen-units = 1`. Keep
+- [x] `[profile.release]`: `lto = "fat"`, `codegen-units = 1`. Keep
       `panic` as unwind: a panicking request must not take the process down.
-- [ ] Registry: cache "no row, file-backed" answers too, and invalidate in
+- [x] Registry: cache "no row, file-backed" answers too, and invalidate in
       `provision`, at the end of an engine move, and in `evict`. Every
       writer of the registry is this process, so local invalidation is
       enough.
-- [ ] `PROXYDB_PG_REPLICA_POLL_MS` (`standard` 25, `small` 200). A slower
+- [x] `PROXYDB_PG_REPLICA_POLL_MS` (`standard` 25, `small` 200). A slower
       poll means more fenced reads fall back to the primary; it never
       returns a stale read.
-- [ ] RPC spans at `debug` level (or `skip_all`) if L0 shows they cost.
-- [ ] **Lite image (D8).** A Cargo feature `postgres` (default on, inside
+- [x] RPC spans at `debug` level (or `skip_all`) if L0 shows they cost.
+- [x] **Lite image (D8).** A Cargo feature `postgres` (default on, inside
       `server`) gates `engine/postgres.rs`, the registry's Postgres side,
       the migrate binary and their dependencies. `PROXYDB_ENGINES=postgres`
       on a lite build refuses to boot with a plain message. The Dockerfile
@@ -327,9 +327,31 @@ refuses the 200 MB result. Read p99 is 45–63 ms against a 50 ms target
       `:<ver>` and `:<ver>-lite`. `cargo test --no-default-features
       --features server` runs in the suite so the gate can't rot. L0's
       bench records the RSS and binary-size difference.
-- [ ] `PROXYDB_WORKER_THREADS` (default: `available_parallelism`, which
+- [x] `PROXYDB_WORKER_THREADS` (default: `available_parallelism`, which
       respects cgroup quotas). `max_blocking_threads` comes from L3's
       connection cap instead of tokio's default of 512.
+
+Done 2026-12-14, with these changes from the list above:
+- **mimalloc is opt-in, not the default.** At 0.5 vCPU it was no faster
+  than musl's malloc and held 100 MiB RSS against 61 MiB, or 63 MiB with
+  `MIMALLOC_PURGE_DELAY=0`. jemalloc wasn't tried: nothing here is
+  allocation-bound yet. Re-measure after L3, on more than one core.
+- The build argument is `CARGO_FEATURES` (the whole flag string), and the
+  feature list is `--no-default-features --features server`. The release
+  pushing `:<ver>-lite` is the release's job, not this PR's.
+- The registry cache drops an entry wherever a registry row is written
+  (provision, Postgres home created or dropped, backend state, maintenance
+  windows). `evict` closes a SQLite connection and decides nothing about
+  the engine, so it doesn't need to.
+- The per-request "request completed" line moved to debug with the spans.
+- Measured: nothing past the noise (`docs/bench.md`). The lite image is
+  17.7 MB against 19.6 MB, with the same RSS. The CPU lever is L3.
+
+Tests: `tests/lite.rs` (the lite build serves SQLite and refuses the
+Postgres-only calls with `ERR_VALIDATION`; it runs only under
+`--no-default-features --features server`), the registry cache's
+invalidation in `tests/maintenance.rs` (fails if `provision` stops
+forgetting), and `tuning` unit tests for the new variables.
 
 ### L3: SQLite off the async workers, on libsql-rusqlite (D4)
 

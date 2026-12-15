@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+#[cfg(feature = "postgres")]
 use deadpool_postgres::Pool;
 
 use crate::{Maintenance, ERR_DB_CONNECT, ERR_INVALID_TENANT, ERR_VALIDATION};
@@ -165,6 +166,7 @@ pub(crate) const SQLITE_COMPAT_SQL: &str = include_str!("sql/sqlite_compat.sql")
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Registry {
+    #[cfg(feature = "postgres")]
     pg: Option<Pool>,
     sqlite_dir: PathBuf,
     unknown: UnknownTenant,
@@ -173,9 +175,16 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub(crate) fn sqlite_only(sqlite_dir: PathBuf) -> Self {
-        Registry { pg: None, sqlite_dir, unknown: UnknownTenant::Sqlite, cache: DashMap::new() }
+        Registry {
+            #[cfg(feature = "postgres")]
+            pg: None,
+            sqlite_dir,
+            unknown: UnknownTenant::Sqlite,
+            cache: DashMap::new(),
+        }
     }
 
+    #[cfg(feature = "postgres")]
     pub(crate) fn with_postgres(pg: Pool, sqlite_dir: PathBuf, unknown: UnknownTenant) -> Self {
         Registry { pg: Some(pg), sqlite_dir, unknown, cache: DashMap::new() }
     }
@@ -194,6 +203,7 @@ impl Registry {
     /// Gives every SQLite file without a row a `backend='sqlite'` row
     /// (§8 Phase 4), so maintenance and moves can name it. Idempotent; run at
     /// boot. Returns how many it recorded.
+    #[cfg(feature = "postgres")]
     pub(crate) async fn backfill_sqlite_files(&self) -> Result<usize, String> {
         let Some(pg) = &self.pg else { return Ok(0) };
         let mut recorded = 0;
@@ -223,6 +233,7 @@ impl Registry {
     /// The Postgres home for a tenant that has a registry row: its role and
     /// schema, created if missing, and the coordinates to reach them. The
     /// row's backend is untouched (the move switches it when it is done).
+    #[cfg(feature = "postgres")]
     pub(crate) async fn create_pg_home(&self, tenant_id: &str) -> Result<TenantRef, String> {
         let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}moving a tenant needs the Postgres registry"))?;
         let existing = lookup(pg, tenant_id).await?.ok_or_else(|| format!("{ERR_INVALID_TENANT}{tenant_id} has no registry row"))?;
@@ -240,11 +251,13 @@ impl Registry {
             ))
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}creating {tenant_id}'s schema: {e}"))?;
+        self.forget(tenant_id);
         Ok(TenantRef { backend: Backend::Postgres, ..existing })
     }
 
     /// Drops a tenant's Postgres schema: a failed or cancelled move, or the
     /// other half of a move back.
+    #[cfg(feature = "postgres")]
     pub(crate) async fn drop_pg_home(&self, tenant_id: &str) -> Result<(), String> {
         let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"))?;
         let schema = schema_name(tenant_id);
@@ -267,9 +280,11 @@ impl Registry {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(crate::engine::postgres::pg_err(&format!("{ERR_DB_CONNECT}dropping {tenant_id}'s schema: "), e));
         }
+        self.forget(tenant_id);
         Ok(())
     }
 
+    #[cfg(feature = "postgres")]
     pub(crate) async fn set_backend_state(&self, tenant_id: &str, backend: Backend, state: &str) -> Result<(), String> {
         let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"))?;
         let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
@@ -286,6 +301,7 @@ impl Registry {
 
     /// Opens (or replaces) a tenant's maintenance window. The tenant must
     /// have a registry row.
+    #[cfg(feature = "postgres")]
     pub(crate) async fn set_maintenance(
         &self,
         tenant_id: &str,
@@ -325,6 +341,7 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(feature = "postgres")]
     pub(crate) async fn clear_maintenance(&self, tenant_id: &str) -> Result<(), String> {
         let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}maintenance needs the Postgres registry"))?;
         let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
@@ -348,6 +365,7 @@ impl Registry {
     /// one, an existing SQLite file means SQLite (until the Phase 4 backfill
     /// gives every file a row); without either, `PROXYDB_UNKNOWN_TENANT`
     /// decides.
+    #[cfg(feature = "postgres")]
     pub(crate) async fn resolve(&self, tenant_id: &str) -> Result<TenantRef, String> {
         let Some(pg) = &self.pg else {
             return Ok(Self::sqlite_ref(tenant_id));
@@ -370,16 +388,19 @@ impl Registry {
                 }
             },
         };
-        // Only a registry row is cached: a file-backed answer without one may
-        // turn into a row when the tenant is provisioned or moved.
-        if from_row {
-            self.cache.insert(tenant_id.to_string(), (tenant.clone(), Instant::now()));
-        }
+        // File-backed answers are cached too (lean-runtime L2): without that,
+        // every request for a SQLite tenant with no row cost a registry query
+        // and a stat. Such an answer turns into a row only through this
+        // process (provision, a move, a maintenance window), and each of those
+        // writers calls `forget` first. CACHE_TTL bounds anything else.
+        let _ = from_row;
+        self.cache.insert(tenant_id.to_string(), (tenant.clone(), Instant::now()));
         Ok(tenant)
     }
 
     /// Records a tenant, creating its role and schema on Postgres. Idempotent:
     /// a tenant that already has a row keeps it.
+    #[cfg(feature = "postgres")]
     pub(crate) async fn provision(&self, tenant_id: &str, backend: Backend) -> Result<TenantRef, String> {
         let Some(pg) = &self.pg else {
             return Ok(Self::sqlite_ref(tenant_id));
@@ -417,6 +438,30 @@ impl Registry {
     }
 }
 
+// The lite build (no `postgres` feature): every tenant is a SQLite file, and
+// whatever needs the Postgres registry is refused as it is when Postgres is
+// not enabled.
+#[cfg(not(feature = "postgres"))]
+impl Registry {
+    pub(crate) async fn backfill_sqlite_files(&self) -> Result<usize, String> {
+        Ok(0)
+    }
+    pub(crate) async fn set_maintenance(&self, _tenant_id: &str, _request: &crate::MaintenanceRequest) -> Result<(), String> {
+        Err(format!("{ERR_VALIDATION}maintenance needs the Postgres registry"))
+    }
+    pub(crate) async fn clear_maintenance(&self, _tenant_id: &str) -> Result<(), String> {
+        Err(format!("{ERR_VALIDATION}maintenance needs the Postgres registry"))
+    }
+    pub(crate) async fn resolve(&self, tenant_id: &str) -> Result<TenantRef, String> {
+        let _ = (&self.sqlite_dir, &self.unknown, &self.cache, ERR_DB_CONNECT, ERR_INVALID_TENANT, CACHE_TTL);
+        Ok(Self::sqlite_ref(tenant_id))
+    }
+    pub(crate) async fn provision(&self, tenant_id: &str, _backend: Backend) -> Result<TenantRef, String> {
+        Ok(Self::sqlite_ref(tenant_id))
+    }
+}
+
+#[cfg(feature = "postgres")]
 async fn lookup(pg: &Pool, tenant_id: &str) -> Result<Option<TenantRef>, String> {
     let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
     let row = client

@@ -1,3 +1,7 @@
+// The lite build (no `postgres` feature) leaves the registry's and the
+// translator's Postgres halves unused; they stay compiled for the SQLite
+// paths they share.
+#![cfg_attr(all(feature = "server", not(feature = "postgres")), allow(dead_code, unused_imports))]
 use serde::{Deserialize, Serialize};
 
 pub mod client;
@@ -15,6 +19,7 @@ mod server;
 #[cfg(feature = "server")]
 mod util;
 #[cfg(feature = "server")]
+#[cfg(feature = "postgres")]
 mod migrate;
 
 
@@ -365,6 +370,7 @@ pub fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
 }
 
 #[cfg(feature = "server")]
+#[cfg(feature = "postgres")]
 pub use engine::postgres::{PgSettings, ReadRouting};
 #[cfg(feature = "server")]
 pub use registry::{UnknownTenant, PGVECTOR_REQUIRED_ENV};

@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use crate::registry::TenantRef;
 use crate::{BatchResult, ExecuteResult, ProxyValue, ResultSet};
 
+#[cfg(feature = "postgres")]
 pub(crate) mod postgres;
 pub(crate) mod sqlite;
 pub(crate) mod translate;

@@ -54,9 +54,25 @@ chrono = { version = "0.4", default-features = false, features = ["std"], option
 bytes = { version = "1", optional = true }
 # Reading a client certificate's URI SAN: who is calling (§8a).
 x509-parser = { version = "0.16", optional = true }
+# Opt-in allocator (lean-runtime L2). Measured at 0.5 vCPU it was no
+# faster than musl's malloc and held ~40 MiB more RSS unless run with
+# MIMALLOC_PURGE_DELAY=0 (docs/bench.md), so it is not the default.
+mimalloc = { version = "0.1", optional = true, default-features = false }
 
 [features]
-default = ["server"]
+default = ["server", "postgres"]
+# The Postgres engine, its registry and engine moves. Off = the lite build
+# (lean-runtime D8): SQLite only, smaller and leaner.
+postgres = [
+    "server",
+    "dep:tokio-postgres",
+    "dep:deadpool-postgres",
+    "dep:tokio-postgres-rustls",
+    "dep:rust_decimal",
+    "dep:chrono",
+    "dep:bytes",
+]
+mimalloc = ["dep:mimalloc"]
 server = [
     "dep:axum",
     "dep:libsql",
@@ -68,21 +84,15 @@ server = [
     "dep:metrics-exporter-prometheus",
     "dep:uuid",
     "dep:async-trait",
-    "dep:tokio-postgres",
-    "dep:deadpool-postgres",
-    "dep:tokio-postgres-rustls",
-    "dep:rust_decimal",
-    "dep:chrono",
-    "dep:bytes",
     "dep:x509-parser",
 ]
 # Runs tests/postgres.rs against a real Postgres named by PROXYDB_TEST_PG_URL.
-pg-tests = ["server"]
+pg-tests = ["postgres"]
 
 [[bin]]
 name = "proxydb-migrate"
 path = "src/bin/migrate.rs"
-required-features = ["server"]
+required-features = ["postgres"]
 
 [[bin]]
 name = "proxydb-bench"
@@ -92,6 +102,14 @@ path = "sample/bench/bench.rs"
 name = "proxydb-client-transaction-example"
 path = "sample/client/transaction_example.rs"
 
+[profile.release]
+# lean-runtime L2. panic stays `unwind`: a panicking request must fail
+# alone (phase R), not abort the process.
+lto = "fat"
+codegen-units = 1
+
 [dev-dependencies]
 tempfile = "3.27.0"
 rcgen = "0.13"
+# tests/listen.rs reads raw sockets; the postgres deps used to bring io-util in.
+tokio = { version = "1.47.1", features = ["io-util"] }

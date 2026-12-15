@@ -19,10 +19,13 @@ use tarpc::context;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+#[cfg(feature = "postgres")]
 use crate::engine::postgres::{primary_pool, PgSettings, PostgresEngine};
 use crate::engine::sqlite::SqliteEngine;
 use crate::engine::{Engine, EngineTx};
-use crate::registry::{Backend, Registry, TenantRef, UnknownTenant, BOOTSTRAP_SQL, PGVECTOR_REQUIRED_ENV, PGVECTOR_SQL, PGVECTOR_VERSION_SQL, SQLITE_COMPAT_SQL};
+use crate::registry::{Backend, Registry, TenantRef};
+#[cfg(feature = "postgres")]
+use crate::registry::{UnknownTenant, BOOTSTRAP_SQL, PGVECTOR_REQUIRED_ENV, PGVECTOR_SQL, PGVECTOR_VERSION_SQL, SQLITE_COMPAT_SQL};
 use crate::util::now_millis;
 use crate::engine::translate::reads_only;
 use crate::{
@@ -66,6 +69,7 @@ impl TxSession {
 #[derive(Clone)]
 pub struct ProxyServer {
     sqlite: Arc<SqliteEngine>,
+    #[cfg(feature = "postgres")]
     postgres: Option<Arc<PostgresEngine>>,
     registry: Arc<Registry>,
     tx_sessions: Arc<DashMap<String, Arc<TxSession>>>,
@@ -118,6 +122,7 @@ impl ProxyServer {
         let data_dir = data_dir.into();
         ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
+            #[cfg(feature = "postgres")]
             postgres: None,
             registry: Arc::new(Registry::sqlite_only(data_dir)),
             tx_sessions: Arc::new(DashMap::new()),
@@ -131,6 +136,7 @@ impl ProxyServer {
         &self.registry
     }
 
+    #[cfg(feature = "postgres")]
     pub(crate) fn postgres_ref(&self) -> Option<&PostgresEngine> {
         self.postgres.as_deref()
     }
@@ -154,6 +160,7 @@ impl ProxyServer {
     // A move still `running` at boot was cut short by a restart: it never
     // resumes. Its job fails as `interrupted`, its half-made Postgres schema
     // goes, and the tenant is active on SQLite again (§8a).
+    #[cfg(feature = "postgres")]
     async fn fail_interrupted_moves(&self) -> Result<(), String> {
         let Some(pg) = self.postgres.as_ref() else { return Ok(()) };
         let client = pg.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
@@ -175,6 +182,7 @@ impl ProxyServer {
         Ok(())
     }
 
+    #[cfg(feature = "postgres")]
     async fn record_job(&self, job: &EngineJob) -> Result<(), String> {
         let pg = self.postgres.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no postgres"))?;
         let client = pg.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
@@ -211,8 +219,10 @@ impl ProxyServer {
         Arc::get_mut(&mut self.sqlite)
             .expect("with_tuning is called before the server is shared")
             .set_options(t.sqlite.clone());
+        #[cfg(feature = "postgres")]
         if let Some(pg) = &self.postgres {
             pg.set_max_result_bytes(t.sqlite.max_result_bytes);
+            pg.set_replica_poll(t.pg_replica_poll);
         }
         self.inflight = (t.max_inflight > 0).then(|| Arc::new(tokio::sync::Semaphore::new(t.max_inflight)));
         self
@@ -237,6 +247,8 @@ impl ProxyServer {
     /// is refused (`PROXYDB_PG_CHECKOUT_TIMEOUT_MS`; default 5 s). No effect
     /// without the Postgres engine.
     pub fn with_pg_checkout_timeout(self, timeout: Duration) -> Self {
+        let _ = timeout;
+        #[cfg(feature = "postgres")]
         if let Some(pg) = &self.postgres {
             pg.set_checkout_timeout(timeout);
         }
@@ -259,6 +271,7 @@ impl ProxyServer {
     // Postgres for the rest, with the registry on the Postgres primary.
     // Creates the registry and function schemas if they are missing, and
     // fails if the primary cannot be reached.
+    #[cfg(feature = "postgres")]
     pub async fn with_postgres(
         data_dir: impl Into<PathBuf>,
         settings: PgSettings,
@@ -271,6 +284,7 @@ impl ProxyServer {
     /// [`Self::with_postgres`], saying explicitly whether boot requires
     /// pgvector (works-core native-agents.md §8.2) instead of reading
     /// `PROXYDB_REQUIRE_PGVECTOR`.
+    #[cfg(feature = "postgres")]
     pub async fn with_postgres_requiring(
         data_dir: impl Into<PathBuf>,
         settings: PgSettings,
@@ -322,10 +336,78 @@ impl ProxyServer {
         Ok(server)
     }
 
+    #[cfg(feature = "postgres")]
+    async fn engine_job_row(&self, job_id: String) -> Result<EngineJob, String> {
+        let pg = self.postgres.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no postgres"))?;
+        let client = pg.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let row = client
+            .query_opt(
+                "SELECT tenant_id, target, state, report, error, (extract(epoch FROM started_at) * 1000)::int8,
+                        (extract(epoch FROM finished_at) * 1000)::int8
+                 FROM proxydb.engine_migrations WHERE job_id = $1",
+                &[&job_id],
+            )
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?
+            .ok_or_else(|| format!("{ERR_VALIDATION}no move {job_id}"))?;
+        Ok(EngineJob {
+            job_id,
+            tenant_id: row.get(0),
+            target: row.get(1),
+            state: row.get(2),
+            report: row.get::<_, Option<serde_json::Value>>(3).and_then(|v| serde_json::from_value(v).ok()),
+            error: row.get(4),
+            started_at_ms: row.get(5),
+            finished_at_ms: row.get(6),
+        })
+    }
+    fn has_postgres(&self) -> bool {
+        #[cfg(feature = "postgres")]
+        return self.postgres.is_some();
+        #[cfg(not(feature = "postgres"))]
+        false
+    }
+}
+
+// The lite build: the engine-move methods stay in the trait (its order is
+// the wire format) and refuse, as they do when Postgres is not enabled.
+#[cfg(not(feature = "postgres"))]
+impl ProxyServer {
+    async fn engine_job_row(&self, _job_id: String) -> Result<EngineJob, String> {
+        Err(no_postgres())
+    }
+    async fn record_job(&self, _job: &EngineJob) -> Result<(), String> {
+        Err(no_postgres())
+    }
+    pub(crate) async fn sqlite_fingerprint(&self, _tenant_id: &str) -> Result<String, String> {
+        Err(no_postgres())
+    }
+    pub(crate) async fn move_to_postgres(
+        &self,
+        _tenant_id: &str,
+        _schema: &crate::TargetSchema,
+        _commit: bool,
+    ) -> Result<crate::MoveReport, String> {
+        Err(no_postgres())
+    }
+}
+
+#[cfg(not(feature = "postgres"))]
+fn no_postgres() -> String {
+    format!("{ERR_VALIDATION}this proxydb is built without postgres (the lite image)")
+}
+
+impl ProxyServer {
     /// Closes idle pooled Postgres connections and prunes per-tenant
     /// bookkeeping (lean-runtime L1). Returns how many connections closed.
     pub fn reap_idle_pg(&self, idle: Duration) -> usize {
-        self.postgres.as_ref().map_or(0, |pg| pg.reap_idle(idle))
+        #[cfg(feature = "postgres")]
+        return self.postgres.as_ref().map_or(0, |pg| pg.reap_idle(idle));
+        #[cfg(not(feature = "postgres"))]
+        {
+            let _ = idle;
+            0
+        }
     }
 
     /// SQLite's own allocations across every tenant connection: (now, peak).
@@ -486,10 +568,13 @@ impl ProxyServer {
         let t = self.registry.resolve(tenant_id).await?;
         let engine: &dyn Engine = match t.backend {
             Backend::Sqlite => self.sqlite.as_ref(),
+            #[cfg(feature = "postgres")]
             Backend::Postgres => match &self.postgres {
                 Some(pg) => pg.as_ref(),
                 None => return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled")),
             },
+            #[cfg(not(feature = "postgres"))]
+            Backend::Postgres => return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled")),
         };
         Ok((t, engine))
     }
@@ -530,7 +615,9 @@ impl ProxyServer {
 
         match &result {
             Ok(_) => {
-                tracing::info!(elapsed_ms = elapsed.as_millis() as u64, "request completed")
+                // Debug, not info: at info this was a formatted log line per
+                // request, a real cost on half a core (lean-runtime L2).
+                tracing::debug!(elapsed_ms = elapsed.as_millis() as u64, "request completed")
             }
             Err(e) if refused => {
                 tracing::debug!(error = %e, "refused for maintenance")
@@ -545,7 +632,7 @@ impl ProxyServer {
 }
 
 impl DatabaseProxy for ProxyServer {
-    #[tracing::instrument(skip(self, _ctx, sql, params), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, sql, params), fields(tenant_id = %tenant_id))]
     async fn execute_query(
         self,
         _ctx: context::Context,
@@ -572,7 +659,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("execute_query", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, statements), fields(tenant_id = %tenant_id, statement_count = statements.len()))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, statements), fields(tenant_id = %tenant_id, statement_count = statements.len()))]
     async fn execute_batch(
         self,
         _ctx: context::Context,
@@ -604,7 +691,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("execute_batch", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, sql, params), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, sql, params), fields(tenant_id = %tenant_id))]
     async fn execute(
         self,
         _ctx: context::Context,
@@ -623,7 +710,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("execute", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tenant_id = %tenant_id))]
     async fn begin_transaction(self, _ctx: context::Context, tenant_id: String) -> Result<String, String> {
         let start = Instant::now();
         let _admitted = self.admit().await;
@@ -643,7 +730,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("begin_transaction", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, sql, params), fields(tx_id = %tx_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, sql, params), fields(tx_id = %tx_id))]
     async fn tx_query(
         self,
         _ctx: context::Context,
@@ -669,7 +756,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("tx_query", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, sql, params), fields(tx_id = %tx_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, sql, params), fields(tx_id = %tx_id))]
     async fn tx_execute(
         self,
         _ctx: context::Context,
@@ -692,21 +779,21 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("tx_execute", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx), fields(tx_id = %tx_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tx_id = %tx_id))]
     async fn commit_transaction(self, _ctx: context::Context, tx_id: String) -> Result<(), String> {
         let start = Instant::now();
         let result = async { self.take_session(&tx_id).await?.commit().await }.await;
         Self::finish_request("commit_transaction", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx), fields(tx_id = %tx_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tx_id = %tx_id))]
     async fn rollback_transaction(self, _ctx: context::Context, tx_id: String) -> Result<(), String> {
         let start = Instant::now();
         let result = async { self.take_session(&tx_id).await?.rollback().await }.await;
         Self::finish_request("rollback_transaction", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, sql), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, sql), fields(tenant_id = %tenant_id))]
     async fn execute_script(self, _ctx: context::Context, tenant_id: String, sql: String) -> Result<(), String> {
         let start = Instant::now();
         let _admitted = self.admit().await;
@@ -722,14 +809,14 @@ impl DatabaseProxy for ProxyServer {
     // New tenants go to Postgres when it is enabled. A tenant that already
     // has a SQLite file is recorded as SQLite instead: provisioning never
     // moves data (moving is proxydb-migrate's job, §8).
-    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tenant_id = %tenant_id))]
     async fn provision_tenant(self, _ctx: context::Context, tenant_id: String) -> Result<(), String> {
         let start = Instant::now();
         let _admitted = self.admit().await;
         let result = async {
             self.refuse_if_limited("provisioning a tenant")?;
             validate_tenant_id(&tenant_id)?;
-            if self.postgres.is_none() {
+            if !self.has_postgres() {
                 return Ok(());
             }
             let backend = if self.sqlite.has_file(&tenant_id) { Backend::Sqlite } else { Backend::Postgres };
@@ -739,7 +826,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("provision_tenant", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tenant_id = %tenant_id))]
     async fn tenant_info(self, _ctx: context::Context, tenant_id: String) -> Result<TenantInfo, String> {
         let start = Instant::now();
         let result = async {
@@ -750,7 +837,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("tenant_info", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tenant_id = %tenant_id))]
     async fn tenant_status(self, _ctx: context::Context, tenant_id: String) -> Result<TenantStatus, String> {
         let start = Instant::now();
         let result = async {
@@ -761,7 +848,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("tenant_status", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, request), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, request), fields(tenant_id = %tenant_id))]
     async fn set_maintenance(self, _ctx: context::Context, tenant_id: String, request: MaintenanceRequest) -> Result<(), String> {
         let start = Instant::now();
         let result = async {
@@ -780,7 +867,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("set_maintenance", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, schema), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, schema), fields(tenant_id = %tenant_id))]
     async fn engine_preflight(
         self,
         _ctx: context::Context,
@@ -803,7 +890,7 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("engine_preflight", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx, schema), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx, schema), fields(tenant_id = %tenant_id))]
     async fn engine_migrate(
         self,
         _ctx: context::Context,
@@ -865,39 +952,18 @@ impl DatabaseProxy for ProxyServer {
         Self::finish_request("engine_migrate", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx), fields(job_id = %job_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(job_id = %job_id))]
     async fn engine_job(self, _ctx: context::Context, job_id: String) -> Result<EngineJob, String> {
         let start = Instant::now();
         let result = async {
             self.require_admin()?;
-            let pg = self.postgres.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no postgres"))?;
-            let client = pg.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-            let row = client
-                .query_opt(
-                    "SELECT tenant_id, target, state, report, error, (extract(epoch FROM started_at) * 1000)::int8,
-                            (extract(epoch FROM finished_at) * 1000)::int8
-                     FROM proxydb.engine_migrations WHERE job_id = $1",
-                    &[&job_id],
-                )
-                .await
-                .map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?
-                .ok_or_else(|| format!("{ERR_VALIDATION}no move {job_id}"))?;
-            Ok(EngineJob {
-                job_id,
-                tenant_id: row.get(0),
-                target: row.get(1),
-                state: row.get(2),
-                report: row.get::<_, Option<serde_json::Value>>(3).and_then(|v| serde_json::from_value(v).ok()),
-                error: row.get(4),
-                started_at_ms: row.get(5),
-                finished_at_ms: row.get(6),
-            })
+            self.engine_job_row(job_id).await
         }
         .await;
         Self::finish_request("engine_job", result, start.elapsed())
     }
 
-    #[tracing::instrument(skip(self, _ctx), fields(tenant_id = %tenant_id))]
+    #[tracing::instrument(level = "debug", skip(self, _ctx), fields(tenant_id = %tenant_id))]
     async fn clear_maintenance(self, _ctx: context::Context, tenant_id: String, actor: String) -> Result<(), String> {
         let start = Instant::now();
         let result = async {
