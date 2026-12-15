@@ -73,6 +73,32 @@ pub(crate) struct TenantRef {
     /// `active`, `migrating` or `suspended`.
     pub state: String,
     pub maintenance: Option<Maintenance>,
+    /// Postgres only: the cluster holding the schema (lean-runtime L6).
+    /// [`DEFAULT_CLUSTER`] is the primary the registry lives on.
+    pub cluster: String,
+}
+
+/// The cluster the registry lives on, and where every tenant was before L6
+/// (the column's default).
+pub const DEFAULT_CLUSTER: &str = "default";
+
+/// Where a new Postgres tenant goes (`PROXYDB_PG_PLACE`, D11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placement {
+    /// The configured cluster holding the fewest Postgres tenants; a tie
+    /// goes to `default`, then to the first by name.
+    Fewest,
+    /// Always this cluster.
+    Pinned(String),
+}
+
+impl Placement {
+    pub fn parse(s: &str) -> Placement {
+        match s.trim() {
+            "" | "fewest" => Placement::Fewest,
+            name => Placement::Pinned(name.to_string()),
+        }
+    }
 }
 
 /// The tenant's schema and role name: `t_<tenant_id>`, unless that would pass
@@ -124,6 +150,12 @@ CREATE TABLE IF NOT EXISTS proxydb.engine_migrations (
   started_at  timestamptz NOT NULL DEFAULT now(),
   finished_at timestamptz
 );
+";
+
+/// What every cluster's database needs, the registry's included: the
+/// function schema every tenant's `search_path` reaches, and no public
+/// schema to write in. [`SQLITE_COMPAT_SQL`] and [`PGVECTOR_SQL`] follow.
+pub(crate) const CLUSTER_SQL: &str = "
 CREATE SCHEMA IF NOT EXISTS proxydb_fn;
 GRANT USAGE ON SCHEMA proxydb_fn TO PUBLIC;
 CREATE OR REPLACE FUNCTION proxydb_fn.proxydb_now_text() RETURNS text
@@ -168,6 +200,12 @@ const CACHE_TTL: Duration = Duration::from_secs(30);
 pub(crate) struct Registry {
     #[cfg(feature = "postgres")]
     pg: Option<Pool>,
+    // The other clusters' primaries, by name (L6), for creating and
+    // dropping schemas there. The registry itself stays on `pg`.
+    #[cfg(feature = "postgres")]
+    clusters: std::collections::BTreeMap<String, Pool>,
+    #[cfg(feature = "postgres")]
+    place: Placement,
     sqlite_dir: PathBuf,
     unknown: UnknownTenant,
     cache: DashMap<String, (TenantRef, Instant)>,
@@ -178,6 +216,10 @@ impl Registry {
         Registry {
             #[cfg(feature = "postgres")]
             pg: None,
+            #[cfg(feature = "postgres")]
+            clusters: Default::default(),
+            #[cfg(feature = "postgres")]
+            place: Placement::Fewest,
             sqlite_dir,
             unknown: UnknownTenant::Sqlite,
             cache: DashMap::new(),
@@ -186,7 +228,56 @@ impl Registry {
 
     #[cfg(feature = "postgres")]
     pub(crate) fn with_postgres(pg: Pool, sqlite_dir: PathBuf, unknown: UnknownTenant) -> Self {
-        Registry { pg: Some(pg), sqlite_dir, unknown, cache: DashMap::new() }
+        Registry { pg: Some(pg), clusters: Default::default(), place: Placement::Fewest, sqlite_dir, unknown, cache: DashMap::new() }
+    }
+
+    /// Adds the other clusters and the placement rule (L6). A pinned
+    /// cluster must be one of them, or `default`.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn set_clusters(&mut self, clusters: Vec<(String, Pool)>, place: Placement) -> Result<(), String> {
+        self.clusters = clusters.into_iter().collect();
+        if let Placement::Pinned(name) = &place {
+            if name != DEFAULT_CLUSTER && !self.clusters.contains_key(name) {
+                return Err(format!("{ERR_VALIDATION}PROXYDB_PG_PLACE names {name}, which is not a configured cluster"));
+            }
+        }
+        self.place = place;
+        Ok(())
+    }
+
+    /// A cluster's primary pool.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn cluster_pool(&self, name: &str) -> Result<&Pool, String> {
+        if name == DEFAULT_CLUSTER {
+            return self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"));
+        }
+        self.clusters.get(name).ok_or_else(|| format!("{ERR_VALIDATION}cluster {name} is not configured on this proxydb"))
+    }
+
+    /// Where a new Postgres tenant goes under the placement rule (D11).
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn place_new(&self) -> Result<String, String> {
+        if let Placement::Pinned(name) = &self.place {
+            return Ok(name.clone());
+        }
+        if self.clusters.is_empty() {
+            return Ok(DEFAULT_CLUSTER.into());
+        }
+        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"))?;
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let rows = client
+            .query("SELECT cluster, count(*) FROM proxydb.tenants WHERE backend = 'postgres' GROUP BY cluster", &[])
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}counting tenants per cluster: {e}"))?;
+        let count = |name: &str| rows.iter().find(|r| r.get::<_, &str>(0) == name).map_or(0, |r| r.get::<_, i64>(1));
+        let mut best = (count(DEFAULT_CLUSTER), DEFAULT_CLUSTER);
+        for name in self.clusters.keys() {
+            let n = count(name);
+            if n < best.0 {
+                best = (n, name);
+            }
+        }
+        Ok(best.1.to_string())
     }
 
     pub(crate) fn sqlite_ref(tenant_id: &str) -> TenantRef {
@@ -197,6 +288,7 @@ impl Registry {
             lock_key: 0,
             state: "active".into(),
             maintenance: None,
+            cluster: DEFAULT_CLUSTER.into(),
         }
     }
 
@@ -234,11 +326,11 @@ impl Registry {
     /// schema, created if missing, and the coordinates to reach them. The
     /// row's backend is untouched (the move switches it when it is done).
     #[cfg(feature = "postgres")]
-    pub(crate) async fn create_pg_home(&self, tenant_id: &str) -> Result<TenantRef, String> {
+    pub(crate) async fn create_pg_home(&self, tenant_id: &str, cluster: &str) -> Result<TenantRef, String> {
         let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}moving a tenant needs the Postgres registry"))?;
         let existing = lookup(pg, tenant_id).await?.ok_or_else(|| format!("{ERR_INVALID_TENANT}{tenant_id} has no registry row"))?;
         let schema = existing.schema.clone();
-        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let client = self.cluster_pool(cluster)?.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
         client
             .batch_execute(&format!(
                 "DO $$ BEGIN
@@ -252,16 +344,15 @@ impl Registry {
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}creating {tenant_id}'s schema: {e}"))?;
         self.forget(tenant_id);
-        Ok(TenantRef { backend: Backend::Postgres, ..existing })
+        Ok(TenantRef { backend: Backend::Postgres, cluster: cluster.to_string(), ..existing })
     }
 
     /// Drops a tenant's Postgres schema: a failed or cancelled move, or the
     /// other half of a move back.
     #[cfg(feature = "postgres")]
-    pub(crate) async fn drop_pg_home(&self, tenant_id: &str) -> Result<(), String> {
-        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"))?;
+    pub(crate) async fn drop_pg_home(&self, tenant_id: &str, cluster: &str) -> Result<(), String> {
         let schema = schema_name(tenant_id);
-        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        let client = self.cluster_pool(cluster)?.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
         // Nothing to drop if the move never got as far as making the role.
         let has_role = client
             .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&schema])
@@ -293,6 +384,20 @@ impl Registry {
                 "UPDATE proxydb.tenants SET backend = $2, state = $3 WHERE tenant_id = $1",
                 &[&tenant_id, &backend.as_str(), &state],
             )
+            .await
+            .map_err(|e| crate::engine::postgres::pg_err(&format!("{ERR_DB_CONNECT}updating {tenant_id}: "), e))?;
+        self.forget(tenant_id);
+        Ok(())
+    }
+
+    /// Records which cluster holds a Postgres tenant: the flip at the end
+    /// of a move between clusters, or the target of a move from SQLite.
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn set_cluster(&self, tenant_id: &str, cluster: &str) -> Result<(), String> {
+        let pg = self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"))?;
+        let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        client
+            .execute("UPDATE proxydb.tenants SET cluster = $2 WHERE tenant_id = $1", &[&tenant_id, &cluster])
             .await
             .map_err(|e| crate::engine::postgres::pg_err(&format!("{ERR_DB_CONNECT}updating {tenant_id}: "), e))?;
         self.forget(tenant_id);
@@ -409,6 +514,7 @@ impl Registry {
             return Ok(existing);
         }
         let schema = schema_name(tenant_id);
+        let cluster = if backend == Backend::Postgres { self.place_new().await? } else { DEFAULT_CLUSTER.to_string() };
         let client = pg.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
         if backend == Backend::Postgres {
             // The role owns the schema; proxydb's login role may SET ROLE to
@@ -423,13 +529,14 @@ impl Registry {
                  GRANT \"{schema}\" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
                  CREATE SCHEMA IF NOT EXISTS \"{schema}\" AUTHORIZATION \"{schema}\";"
             );
-            client.batch_execute(&ddl).await.map_err(|e| format!("{ERR_DB_CONNECT}provisioning {tenant_id}: {e}"))?;
+            let home = self.cluster_pool(&cluster)?.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+            home.batch_execute(&ddl).await.map_err(|e| format!("{ERR_DB_CONNECT}provisioning {tenant_id}: {e}"))?;
         }
         client
             .execute(
-                "INSERT INTO proxydb.tenants (tenant_id, schema_name, backend) VALUES ($1, $2, $3)
+                "INSERT INTO proxydb.tenants (tenant_id, schema_name, backend, cluster) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (tenant_id) DO NOTHING",
-                &[&tenant_id, &schema, &backend.as_str()],
+                &[&tenant_id, &schema, &backend.as_str(), &cluster],
             )
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}recording {tenant_id}: {e}"))?;
@@ -467,7 +574,7 @@ async fn lookup(pg: &Pool, tenant_id: &str) -> Result<Option<TenantRef>, String>
     let row = client
         .query_opt(
             "SELECT t.backend, t.schema_name, t.lock_key, t.state, m.mode,
-                    (extract(epoch FROM m.starts_at) * 1000)::int8, (extract(epoch FROM m.ends_at) * 1000)::int8
+                    (extract(epoch FROM m.starts_at) * 1000)::int8, (extract(epoch FROM m.ends_at) * 1000)::int8, t.cluster
              FROM proxydb.tenants t LEFT JOIN proxydb.tenant_maintenance m ON m.tenant_id = t.tenant_id
              WHERE t.tenant_id = $1",
             &[&tenant_id],
@@ -487,5 +594,6 @@ async fn lookup(pg: &Pool, tenant_id: &str) -> Result<Option<TenantRef>, String>
         lock_key: row.get(2),
         state: row.get(3),
         maintenance,
+        cluster: row.get(7),
     }))
 }

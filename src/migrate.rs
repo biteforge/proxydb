@@ -100,13 +100,18 @@ impl ProxyServer {
         if t.backend != Backend::Sqlite {
             return Err(format!("{ERR_VALIDATION}{tenant_id} is not on SQLite"));
         }
-        let pg_engine = self.postgres_ref().ok_or_else(|| format!("{ERR_VALIDATION}the postgres engine is not enabled"))?;
+        self.postgres_ref().ok_or_else(|| format!("{ERR_VALIDATION}the postgres engine is not enabled"))?;
+        // The cluster it goes to (L6): the placement rule's choice, recorded
+        // now so a restart mid-move knows where to clean up.
+        let cluster = self.registry_ref().place_new().await?;
+        let pool = self.cluster_engine(&cluster)?.pool().clone();
         if commit {
+            self.registry_ref().set_cluster(tenant_id, &cluster).await?;
             self.registry_ref().set_backend_state(tenant_id, Backend::Sqlite, "migrating").await?;
             self.drain_transactions(tenant_id).await;
         }
         let started = Instant::now();
-        let outcome = self.copy_and_verify(&t, schema, pg_engine.pool(), commit).await;
+        let outcome = self.copy_and_verify(&t, schema, &cluster, &pool, commit).await;
         let report = match outcome {
             Ok(mut report) => {
                 report.millis = started.elapsed().as_millis() as u64;
@@ -114,7 +119,7 @@ impl ProxyServer {
             }
             Err(e) => {
                 if commit {
-                    let _ = self.registry_ref().drop_pg_home(tenant_id).await;
+                    let _ = self.registry_ref().drop_pg_home(tenant_id, &cluster).await;
                     self.registry_ref().set_backend_state(tenant_id, Backend::Sqlite, "active").await?;
                 }
                 return Err(e);
@@ -122,7 +127,7 @@ impl ProxyServer {
         };
         if !commit || !report.blockers.is_empty() {
             if commit {
-                let _ = self.registry_ref().drop_pg_home(tenant_id).await;
+                let _ = self.registry_ref().drop_pg_home(tenant_id, &cluster).await;
                 self.registry_ref().set_backend_state(tenant_id, Backend::Sqlite, "active").await?;
             }
             return Ok(report);
@@ -150,6 +155,7 @@ impl ProxyServer {
         &self,
         t: &TenantRef,
         schema: &TargetSchema,
+        cluster: &str,
         pool: &deadpool_postgres::Pool,
         commit: bool,
     ) -> Result<MoveReport, String> {
@@ -174,7 +180,7 @@ impl ProxyServer {
             return Ok(MoveReport { version, tables: vec![], rows: 0, millis: 0, blockers });
         }
 
-        let home = self.registry_ref().create_pg_home(&t.id).await?;
+        let home = self.registry_ref().create_pg_home(&t.id, cluster).await?;
         let client = pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
         client
             .batch_execute(&format!(
@@ -226,7 +232,7 @@ impl ProxyServer {
         };
         ended?;
         if finish == "ROLLBACK" {
-            let _ = self.registry_ref().drop_pg_home(&t.id).await;
+            let _ = self.registry_ref().drop_pg_home(&t.id, cluster).await;
         }
         report.blockers = blockers;
         Ok(report)
@@ -408,7 +414,7 @@ impl ProxyServer {
 
     // Waits up to the drain period for the tenant's open transactions, then
     // rolls back whatever is still open (§8a "freezing").
-    async fn drain_transactions(&self, tenant_id: &str) {
+    pub(crate) async fn drain_transactions(&self, tenant_id: &str) {
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         while self.open_transactions_for(tenant_id) > 0 && Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

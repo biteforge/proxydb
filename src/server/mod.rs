@@ -20,12 +20,12 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[cfg(feature = "postgres")]
-use crate::engine::postgres::{primary_pool, PgSettings, PostgresEngine};
+use crate::engine::postgres::{primary_pool, ClusterSpec, PgSettings, PostgresEngine};
 use crate::engine::sqlite::SqliteEngine;
 use crate::engine::{Engine, EngineTx};
 use crate::registry::{Backend, Registry, TenantRef};
 #[cfg(feature = "postgres")]
-use crate::registry::{UnknownTenant, BOOTSTRAP_SQL, PGVECTOR_REQUIRED_ENV, PGVECTOR_SQL, PGVECTOR_VERSION_SQL, SQLITE_COMPAT_SQL};
+use crate::registry::{Placement, UnknownTenant, BOOTSTRAP_SQL, CLUSTER_SQL, DEFAULT_CLUSTER, PGVECTOR_REQUIRED_ENV, PGVECTOR_SQL, PGVECTOR_VERSION_SQL, SQLITE_COMPAT_SQL};
 use crate::util::now_millis;
 use crate::engine::translate::reads_only;
 use crate::{
@@ -71,6 +71,10 @@ pub struct ProxyServer {
     sqlite: Arc<SqliteEngine>,
     #[cfg(feature = "postgres")]
     postgres: Option<Arc<PostgresEngine>>,
+    // The other Postgres clusters, by name (lean-runtime L6). `postgres` is
+    // the default cluster, where the registry lives.
+    #[cfg(feature = "postgres")]
+    pg_clusters: Arc<std::collections::BTreeMap<String, Arc<PostgresEngine>>>,
     registry: Arc<Registry>,
     tx_sessions: Arc<DashMap<String, Arc<TxSession>>>,
     // Who is on the other end of this connection: the URI SAN of its client
@@ -128,6 +132,8 @@ impl ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
             #[cfg(feature = "postgres")]
             postgres: None,
+            #[cfg(feature = "postgres")]
+            pg_clusters: Default::default(),
             registry: Arc::new(Registry::sqlite_only(data_dir)),
             tx_sessions: Arc::new(DashMap::new()),
             inflight: None,
@@ -145,6 +151,54 @@ impl ProxyServer {
     #[cfg(feature = "postgres")]
     pub(crate) fn postgres_ref(&self) -> Option<&PostgresEngine> {
         self.postgres.as_deref()
+    }
+
+    /// The engine of one Postgres cluster.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn cluster_engine(&self, name: &str) -> Result<&PostgresEngine, String> {
+        if name == DEFAULT_CLUSTER {
+            return self.postgres.as_deref().ok_or_else(|| format!("{ERR_VALIDATION}the postgres engine is not enabled"));
+        }
+        self.pg_clusters
+            .get(name)
+            .map(|e| e.as_ref())
+            .ok_or_else(|| format!("{ERR_VALIDATION}cluster {name} is not configured on this proxydb"))
+    }
+
+    // Every Postgres cluster's engine, the default first.
+    #[cfg(feature = "postgres")]
+    fn all_pg(&self) -> impl Iterator<Item = &Arc<PostgresEngine>> {
+        self.postgres.iter().chain(self.pg_clusters.values())
+    }
+
+    /// Adds more Postgres clusters beside the default one, and the rule for
+    /// where new tenants go (lean-runtime L6, D11). Each cluster gets its
+    /// own pools, replicas, poller and fences from `base` with its own URLs,
+    /// and its database gets the function schema. Call it while building
+    /// the server, before [`Self::with_tuning`].
+    #[cfg(feature = "postgres")]
+    pub async fn with_pg_clusters(mut self, base: &PgSettings, clusters: Vec<ClusterSpec>, place: Placement) -> Result<Self, String> {
+        let mut engines = std::collections::BTreeMap::new();
+        let mut pools = Vec::new();
+        for c in clusters {
+            if c.name == DEFAULT_CLUSTER || c.name.is_empty() || engines.contains_key(&c.name) {
+                return Err(format!("{ERR_VALIDATION}cluster name {:?} is reserved, empty or used twice", c.name));
+            }
+            let settings = PgSettings { primary_url: c.primary_url, replica_urls: c.replica_urls, ..base.clone() };
+            let pool = primary_pool(&settings)?;
+            let client = pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}cluster {}: {e}", c.name))?;
+            for sql in [CLUSTER_SQL, SQLITE_COMPAT_SQL, PGVECTOR_SQL] {
+                client.batch_execute(sql).await.map_err(|e| format!("{ERR_DB_CONNECT}preparing cluster {}: {e}", c.name))?;
+            }
+            drop(client);
+            engines.insert(c.name.clone(), Arc::new(PostgresEngine::new(pool.clone(), &settings)?));
+            pools.push((c.name, pool));
+        }
+        Arc::get_mut(&mut self.registry)
+            .expect("with_pg_clusters is called before the server is shared")
+            .set_clusters(pools, place)?;
+        self.pg_clusters = Arc::new(engines);
+        Ok(self)
     }
 
     pub(crate) fn sqlite_ref(&self) -> &SqliteEngine {
@@ -174,18 +228,50 @@ impl ProxyServer {
             .query(
                 "UPDATE proxydb.engine_migrations SET state = 'interrupted', finished_at = now(),
                         error = 'proxydb restarted during the move'
-                 WHERE state = 'running' RETURNING tenant_id",
+                 WHERE state = 'running' RETURNING tenant_id, target",
                 &[],
             )
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
         for r in rows {
-            let tenant: String = r.get(0);
+            let (tenant, target): (String, String) = (r.get(0), r.get(1));
+            if let Some(cluster) = crate::migrate_cluster::cluster_target(&target) {
+                // Between clusters: the registry flips only after the copy
+                // commits, so the tenant is still where it was.
+                tracing::warn!(tenant_id = %tenant, cluster, "a move between clusters was interrupted by a restart; the tenant stays where it was");
+                let t = self.registry.resolve(&tenant).await?;
+                if t.cluster != cluster {
+                    let _ = self.registry.drop_pg_home(&tenant, cluster).await;
+                }
+                self.registry.set_backend_state(&tenant, Backend::Postgres, "active").await?;
+                continue;
+            }
             tracing::warn!(tenant_id = %tenant, "a move was interrupted by a restart; the tenant stays on SQLite");
-            let _ = self.registry.drop_pg_home(&tenant).await;
+            let t = self.registry.resolve(&tenant).await?;
+            let _ = self.registry.drop_pg_home(&tenant, &t.cluster).await;
             self.registry.set_backend_state(&tenant, Backend::Sqlite, "active").await?;
         }
         Ok(())
+    }
+
+    // An engine move's target: `postgres` (from SQLite) or
+    // `postgres:<cluster>` (between clusters, L6).
+    #[cfg(feature = "postgres")]
+    async fn move_fingerprint(&self, tenant_id: &str, target: &str) -> Result<String, String> {
+        match crate::migrate_cluster::cluster_target(target) {
+            _ if target == "postgres" => self.sqlite_fingerprint(tenant_id).await,
+            Some(_) => self.pg_fingerprint(tenant_id).await,
+            None => Err(format!("{ERR_VALIDATION}a move's target is postgres or postgres:<cluster>, not {target}")),
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn run_move(&self, tenant_id: &str, target: &str, schema: &TargetSchema, commit: bool) -> Result<crate::MoveReport, String> {
+        match crate::migrate_cluster::cluster_target(target) {
+            _ if target == "postgres" => self.move_to_postgres(tenant_id, schema, commit).await,
+            Some(cluster) => self.move_to_cluster(tenant_id, cluster, schema, commit).await,
+            None => Err(format!("{ERR_VALIDATION}a move's target is postgres or postgres:<cluster>, not {target}")),
+        }
     }
 
     #[cfg(feature = "postgres")]
@@ -226,7 +312,7 @@ impl ProxyServer {
             .expect("with_tuning is called before the server is shared")
             .set_options(t.sqlite.clone());
         #[cfg(feature = "postgres")]
-        if let Some(pg) = &self.postgres {
+        for pg in self.all_pg() {
             pg.set_max_result_bytes(t.sqlite.max_result_bytes);
             pg.set_replica_poll(t.pg_replica_poll);
         }
@@ -256,7 +342,7 @@ impl ProxyServer {
     pub fn with_pg_checkout_timeout(self, timeout: Duration) -> Self {
         let _ = timeout;
         #[cfg(feature = "postgres")]
-        if let Some(pg) = &self.postgres {
+        for pg in self.all_pg() {
             pg.set_checkout_timeout(timeout);
         }
         self
@@ -306,6 +392,10 @@ impl ProxyServer {
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}bootstrapping the registry: {e}"))?;
         client
+            .batch_execute(CLUSTER_SQL)
+            .await
+            .map_err(|e| format!("{ERR_DB_CONNECT}creating the function schema: {e}"))?;
+        client
             .batch_execute(SQLITE_COMPAT_SQL)
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}creating the SQLite functions: {e}"))?;
@@ -329,6 +419,7 @@ impl ProxyServer {
         let server = ProxyServer {
             sqlite: Arc::new(SqliteEngine::new(data_dir.clone())),
             postgres: Some(Arc::new(PostgresEngine::new(pool.clone(), &settings)?)),
+            pg_clusters: Default::default(),
             registry: Arc::new(Registry::with_postgres(pool, data_dir, unknown)),
             tx_sessions: Arc::new(DashMap::new()),
             inflight: None,
@@ -388,15 +479,10 @@ impl ProxyServer {
     async fn record_job(&self, _job: &EngineJob) -> Result<(), String> {
         Err(no_postgres())
     }
-    pub(crate) async fn sqlite_fingerprint(&self, _tenant_id: &str) -> Result<String, String> {
+    async fn move_fingerprint(&self, _tenant_id: &str, _target: &str) -> Result<String, String> {
         Err(no_postgres())
     }
-    pub(crate) async fn move_to_postgres(
-        &self,
-        _tenant_id: &str,
-        _schema: &crate::TargetSchema,
-        _commit: bool,
-    ) -> Result<crate::MoveReport, String> {
+    async fn run_move(&self, _tenant_id: &str, _target: &str, _schema: &TargetSchema, _commit: bool) -> Result<crate::MoveReport, String> {
         Err(no_postgres())
     }
 }
@@ -411,7 +497,7 @@ impl ProxyServer {
     /// bookkeeping (lean-runtime L1). Returns how many connections closed.
     pub fn reap_idle_pg(&self, idle: Duration) -> usize {
         #[cfg(feature = "postgres")]
-        return self.postgres.as_ref().map_or(0, |pg| pg.reap_idle(idle));
+        return self.all_pg().map(|pg| pg.reap_idle(idle)).sum();
         #[cfg(not(feature = "postgres"))]
         {
             let _ = idle;
@@ -578,10 +664,11 @@ impl ProxyServer {
         let engine: &dyn Engine = match t.backend {
             Backend::Sqlite => self.sqlite.as_ref(),
             #[cfg(feature = "postgres")]
-            Backend::Postgres => match &self.postgres {
-                Some(pg) => pg.as_ref(),
-                None => return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled")),
-            },
+            Backend::Postgres if self.postgres.is_none() => {
+                return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled"))
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres => self.cluster_engine(&t.cluster)?,
             #[cfg(not(feature = "postgres"))]
             Backend::Postgres => return Err(format!("{ERR_VALIDATION}{tenant_id} is on postgres, which is not enabled")),
         };
@@ -888,11 +975,8 @@ impl DatabaseProxy for ProxyServer {
         let result = async {
             self.require_admin()?;
             validate_tenant_id(&tenant_id)?;
-            if target != "postgres" {
-                return Err(format!("{ERR_VALIDATION}only moves to postgres are supported so far"));
-            }
-            let preflight_hash = self.sqlite_fingerprint(&tenant_id).await?;
-            let report = self.move_to_postgres(&tenant_id, &schema, false).await?;
+            let preflight_hash = self.move_fingerprint(&tenant_id, &target).await?;
+            let report = self.run_move(&tenant_id, &target, &schema, false).await?;
             Ok(Preflight { report, preflight_hash })
         }
         .await;
@@ -912,12 +996,9 @@ impl DatabaseProxy for ProxyServer {
         let result = async {
             self.require_admin()?;
             validate_tenant_id(&tenant_id)?;
-            if target != "postgres" {
-                return Err(format!("{ERR_VALIDATION}only moves to postgres are supported so far"));
-            }
             // The operator agreed to the preflight; anything written since is
             // a different move.
-            if self.sqlite_fingerprint(&tenant_id).await? != preflight_hash {
+            if self.move_fingerprint(&tenant_id, &target).await? != preflight_hash {
                 return Err(format!("{ERR_VALIDATION}the tenant changed since its preflight; preflight it again"));
             }
             let job = EngineJob {
@@ -934,7 +1015,7 @@ impl DatabaseProxy for ProxyServer {
             let server = self.clone();
             let job_id = job.job_id.clone();
             tokio::spawn(async move {
-                let outcome = server.move_to_postgres(&job.tenant_id, &schema, true).await;
+                let outcome = server.run_move(&job.tenant_id, &job.target, &schema, true).await;
                 let mut done = job;
                 match outcome {
                     Ok(report) if report.blockers.is_empty() => {
@@ -1079,7 +1160,7 @@ impl DatabaseProxy for ProxyServer {
 // the same transaction: the table (cheap when it exists, and it follows a
 // tenant across an engine move), an hourly prune, and the key itself. `$n`
 // placeholders work on both engines.
-const COMMITS_TABLE_SQL: &str =
+pub(crate) const COMMITS_TABLE_SQL: &str =
     "CREATE TABLE IF NOT EXISTS _proxydb_commits (commit_key TEXT PRIMARY KEY, at_ms BIGINT NOT NULL)";
 const COMMITS_PRUNE_SQL: &str = "DELETE FROM _proxydb_commits WHERE at_ms < $1";
 const COMMITS_INSERT_SQL: &str = "INSERT INTO _proxydb_commits (commit_key, at_ms) VALUES ($1, $2)";

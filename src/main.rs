@@ -306,8 +306,17 @@ async fn build_postgres(tuning: &proxydb::Tuning, engines: &str) -> anyhow::Resu
         proxydb::UnknownTenant::parse(&std::env::var("PROXYDB_UNKNOWN_TENANT").unwrap_or_else(|_| "sqlite".into()))
             .map_err(anyhow::Error::msg)?
     };
-    let server = ProxyServer::with_postgres("./data", settings, unknown).await.map_err(anyhow::Error::msg)?;
-    tracing::info!(engines = %engines, ?unknown, "postgres engine enabled");
+    let clusters = proxydb::ClusterSpec::parse_list(&std::env::var("PROXYDB_PG_CLUSTERS").unwrap_or_default())
+        .map_err(anyhow::Error::msg)?;
+    let place = proxydb::Placement::parse(&std::env::var("PROXYDB_PG_PLACE").unwrap_or_default());
+    let names: Vec<String> = clusters.iter().map(|c| c.name.clone()).collect();
+    let server = ProxyServer::with_postgres("./data", settings.clone(), unknown)
+        .await
+        .map_err(anyhow::Error::msg)?
+        .with_pg_clusters(&settings, clusters, place.clone())
+        .await
+        .map_err(anyhow::Error::msg)?;
+    tracing::info!(engines = %engines, ?unknown, clusters = ?names, ?place, "postgres engine enabled");
     Ok(server)
 }
 

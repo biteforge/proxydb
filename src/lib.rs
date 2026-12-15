@@ -21,6 +21,9 @@ mod util;
 #[cfg(feature = "server")]
 #[cfg(feature = "postgres")]
 mod migrate;
+#[cfg(feature = "server")]
+#[cfg(feature = "postgres")]
+mod migrate_cluster;
 
 
 // ---------------------------------------------------------
@@ -394,9 +397,9 @@ pub fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
 
 #[cfg(feature = "server")]
 #[cfg(feature = "postgres")]
-pub use engine::postgres::{PgSettings, ReadRouting};
+pub use engine::postgres::{ClusterSpec, PgSettings, ReadRouting};
 #[cfg(feature = "server")]
-pub use registry::{UnknownTenant, PGVECTOR_REQUIRED_ENV};
+pub use registry::{Placement, UnknownTenant, DEFAULT_CLUSTER, PGVECTOR_REQUIRED_ENV};
 #[cfg(feature = "server")]
 pub use server::{caller_identity, serve_connection, AccessPolicy, ProxyServer};
 #[cfg(feature = "server")]
