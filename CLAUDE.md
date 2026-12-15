@@ -99,6 +99,8 @@ cd ../../worksh-io/works-core && cargo test --features test-support --test proxy
 | `PROXYDB_PROFILE` | `standard` | `small` sets the lean defaults below (docs/plan/lean-runtime.md §8); each variable still overrides it |
 | `PROXYDB_SQLITE_CACHE_KB` | 20000 (`small` 2000) | page cache per tenant connection |
 | `PROXYDB_SQLITE_MAX_OPEN` | 512 (`small` 32) | tenants kept open; past it the least recently used idle one is closed |
+| `PROXYDB_SQLITE_READERS` | 0 (`small` 2) | read-only connections per tenant beside the writer: `execute_query` reads don't wait for writes or open transactions |
+| `PROXYDB_SQLITE_READER_CACHE_KB` | 2000 (`small` 512) | page cache per reader |
 | `PROXYDB_SQLITE_THREADS` | usable cores | SQLite calls running at once; more than the CPU quota only adds throttling |
 | `PROXYDB_SQLITE_STMT_CACHE` | 64 (`small` 32) | prepared statements kept per tenant connection |
 | `PROXYDB_SQLITE_HEAP_MB` | 0 (`small` 48) | process-wide soft ceiling on SQLite's memory |
@@ -138,6 +140,11 @@ The listen port is hardcoded to **8443**.
   that can't be rolled back is closed (`wedged`), never reused. A
   `SqliteTx` dropped without commit or rollback is rolled back before its
   tenant lock goes.
+- **Readers (L4) answer what `reads_only` says reads**, and anything a
+  reader can't answer runs on the writer: a `query_only` refusal, a "no
+  such table" (the writer's TEMP tables), and connection-scoped functions
+  (`last_insert_rowid()`, `changes()`). A test that needs a read to *wait*
+  for a transaction must set `readers = 0` (`common::spawn_test_server_with`).
 - **Keep SQLite's error wording**: ``SQL Error: SQLite failure: `<msg>` ``
   and "Execute returned rows", as the async libsql crate printed them
   (`sql_text`). works-core matches inside these.
