@@ -55,6 +55,8 @@ tokio-postgres-rustls = { version = "0.13", optional = true }
 rust_decimal = { version = "1", features = ["db-tokio-postgres"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 bytes = { version = "1", optional = true }
+# Sealing an external database's credentials in the registry (lean-runtime L7).
+aes-gcm = { version = "0.10.3", optional = true }
 # Reading a client certificate's URI SAN: who is calling (§8a).
 x509-parser = { version = "0.16", optional = true }
 # Opt-in allocator (lean-runtime L2). Measured at 0.5 vCPU it was no
@@ -74,6 +76,7 @@ postgres = [
     "dep:rust_decimal",
     "dep:chrono",
     "dep:bytes",
+    "dep:aes-gcm",
 ]
 mimalloc = ["dep:mimalloc"]
 server = [

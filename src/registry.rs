@@ -82,6 +82,18 @@ pub(crate) struct TenantRef {
 /// (the column's default).
 pub const DEFAULT_CLUSTER: &str = "default";
 
+/// An external cluster (L7) is named `ext:<tenant_id>`: a customer's own
+/// server, holding that one tenant.
+pub(crate) fn is_external(cluster: &str) -> bool {
+    cluster.starts_with(EXTERNAL_PREFIX)
+}
+
+pub(crate) const EXTERNAL_PREFIX: &str = "ext:";
+
+pub(crate) fn external_cluster(tenant_id: &str) -> String {
+    format!("{EXTERNAL_PREFIX}{tenant_id}")
+}
+
 /// Where a new Postgres tenant goes (`PROXYDB_PG_PLACE`, D11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
@@ -138,6 +150,16 @@ CREATE TABLE IF NOT EXISTS proxydb.tenant_maintenance (
   reason      text NOT NULL,
   set_by      text NOT NULL,
   set_at      timestamptz NOT NULL DEFAULT now()
+);
+-- Customers' own servers (lean-runtime L7): one per tenant, the URL sealed
+-- with PROXYDB_SECRET_KEY, `display` without the password.
+CREATE TABLE IF NOT EXISTS proxydb.external_clusters (
+  tenant_id     text PRIMARY KEY,
+  display       text NOT NULL,
+  sealed_url    bytea NOT NULL,
+  ca_pem        text NOT NULL,
+  pgvector      boolean NOT NULL,
+  registered_at timestamptz NOT NULL DEFAULT now()
 );
 -- Moves between engines (§8a): one row per job, kept.
 CREATE TABLE IF NOT EXISTS proxydb.engine_migrations (
@@ -206,6 +228,9 @@ pub(crate) struct Registry {
     clusters: std::collections::BTreeMap<String, Pool>,
     #[cfg(feature = "postgres")]
     place: Placement,
+    // External clusters' pools (L7), added as their engines are built.
+    #[cfg(feature = "postgres")]
+    externals: DashMap<String, Pool>,
     sqlite_dir: PathBuf,
     unknown: UnknownTenant,
     cache: DashMap<String, (TenantRef, Instant)>,
@@ -220,6 +245,8 @@ impl Registry {
             clusters: Default::default(),
             #[cfg(feature = "postgres")]
             place: Placement::Fewest,
+            #[cfg(feature = "postgres")]
+            externals: DashMap::new(),
             sqlite_dir,
             unknown: UnknownTenant::Sqlite,
             cache: DashMap::new(),
@@ -228,13 +255,24 @@ impl Registry {
 
     #[cfg(feature = "postgres")]
     pub(crate) fn with_postgres(pg: Pool, sqlite_dir: PathBuf, unknown: UnknownTenant) -> Self {
-        Registry { pg: Some(pg), clusters: Default::default(), place: Placement::Fewest, sqlite_dir, unknown, cache: DashMap::new() }
+        Registry {
+            pg: Some(pg),
+            clusters: Default::default(),
+            place: Placement::Fewest,
+            externals: DashMap::new(),
+            sqlite_dir,
+            unknown,
+            cache: DashMap::new(),
+        }
     }
 
     /// Adds the other clusters and the placement rule (L6). A pinned
     /// cluster must be one of them, or `default`.
     #[cfg(feature = "postgres")]
     pub(crate) fn set_clusters(&mut self, clusters: Vec<(String, Pool)>, place: Placement) -> Result<(), String> {
+        if let Some((bad, _)) = clusters.iter().find(|(n, _)| is_external(n)) {
+            return Err(format!("{ERR_VALIDATION}cluster name {bad}: {EXTERNAL_PREFIX} is for customers' servers"));
+        }
         self.clusters = clusters.into_iter().collect();
         if let Placement::Pinned(name) = &place {
             if name != DEFAULT_CLUSTER && !self.clusters.contains_key(name) {
@@ -247,11 +285,45 @@ impl Registry {
 
     /// A cluster's primary pool.
     #[cfg(feature = "postgres")]
-    pub(crate) fn cluster_pool(&self, name: &str) -> Result<&Pool, String> {
+    pub(crate) fn cluster_pool(&self, name: &str) -> Result<Pool, String> {
         if name == DEFAULT_CLUSTER {
-            return self.pg.as_ref().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"));
+            return self.pg.clone().ok_or_else(|| format!("{ERR_VALIDATION}no Postgres registry"));
         }
-        self.clusters.get(name).ok_or_else(|| format!("{ERR_VALIDATION}cluster {name} is not configured on this proxydb"))
+        if is_external(name) {
+            return self
+                .externals
+                .get(name)
+                .map(|p| p.clone())
+                .ok_or_else(|| format!("{ERR_VALIDATION}{name} is not registered on this proxydb"));
+        }
+        self.clusters.get(name).cloned().ok_or_else(|| format!("{ERR_VALIDATION}cluster {name} is not configured on this proxydb"))
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn set_external_pool(&self, name: &str, pool: Option<Pool>) {
+        match pool {
+            Some(p) => {
+                self.externals.insert(name.to_string(), p);
+            }
+            None => {
+                self.externals.remove(name);
+            }
+        }
+    }
+
+    /// Whether the tenant has a registry row (it was provisioned).
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn has_row(&self, tenant_id: &str) -> Result<bool, String> {
+        match &self.pg {
+            Some(pg) => Ok(lookup(pg, tenant_id).await?.is_some()),
+            None => Ok(false),
+        }
+    }
+
+    /// The registry's pool, for the external registrations.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn registry_pool(&self) -> Result<Pool, String> {
+        self.pg.clone().ok_or_else(|| format!("{ERR_VALIDATION}this needs the Postgres registry"))
     }
 
     /// Where a new Postgres tenant goes under the placement rule (D11).
@@ -331,8 +403,12 @@ impl Registry {
         let existing = lookup(pg, tenant_id).await?.ok_or_else(|| format!("{ERR_INVALID_TENANT}{tenant_id} has no registry row"))?;
         let schema = existing.schema.clone();
         let client = self.cluster_pool(cluster)?.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-        client
-            .batch_execute(&format!(
+        // On a customer's server the login owns the schema: there is no
+        // other tenant there, and it may not create roles.
+        let ddl = if is_external(cluster) {
+            format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"")
+        } else {
+            format!(
                 "DO $$ BEGIN
                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{schema}') THEN
                      CREATE ROLE \"{schema}\" NOLOGIN;
@@ -340,7 +416,10 @@ impl Registry {
                  END $$;
                  GRANT \"{schema}\" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
                  CREATE SCHEMA IF NOT EXISTS \"{schema}\" AUTHORIZATION \"{schema}\";"
-            ))
+            )
+        };
+        client
+            .batch_execute(&ddl)
             .await
             .map_err(|e| format!("{ERR_DB_CONNECT}creating {tenant_id}'s schema: {e}"))?;
         self.forget(tenant_id);
@@ -353,6 +432,14 @@ impl Registry {
     pub(crate) async fn drop_pg_home(&self, tenant_id: &str, cluster: &str) -> Result<(), String> {
         let schema = schema_name(tenant_id);
         let client = self.cluster_pool(cluster)?.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        if is_external(cluster) {
+            client
+                .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                .await
+                .map_err(|e| crate::engine::postgres::pg_err(&format!("{ERR_DB_CONNECT}dropping {tenant_id}'s schema: "), e))?;
+            self.forget(tenant_id);
+            return Ok(());
+        }
         // Nothing to drop if the move never got as far as making the role.
         let has_role = client
             .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&schema])

@@ -96,6 +96,18 @@ impl ProxyServer {
         schema: &TargetSchema,
         commit: bool,
     ) -> Result<MoveReport, String> {
+        self.move_to_postgres_on(tenant_id, schema, None, commit).await
+    }
+
+    /// [`Self::move_to_postgres`] onto a named cluster (L6/L7), or where the
+    /// placement rule says when `None`.
+    pub(crate) async fn move_to_postgres_on(
+        &self,
+        tenant_id: &str,
+        schema: &TargetSchema,
+        cluster: Option<&str>,
+        commit: bool,
+    ) -> Result<MoveReport, String> {
         let t = self.registry_ref().resolve(tenant_id).await?;
         if t.backend != Backend::Sqlite {
             return Err(format!("{ERR_VALIDATION}{tenant_id} is not on SQLite"));
@@ -103,8 +115,11 @@ impl ProxyServer {
         self.postgres_ref().ok_or_else(|| format!("{ERR_VALIDATION}the postgres engine is not enabled"))?;
         // The cluster it goes to (L6): the placement rule's choice, recorded
         // now so a restart mid-move knows where to clean up.
-        let cluster = self.registry_ref().place_new().await?;
-        let pool = self.cluster_engine(&cluster)?.pool().clone();
+        let cluster = match cluster {
+            Some(c) => c.to_string(),
+            None => self.registry_ref().place_new().await?,
+        };
+        let pool = self.cluster_engine(&cluster).await?.pool().clone();
         if commit {
             self.registry_ref().set_cluster(tenant_id, &cluster).await?;
             self.registry_ref().set_backend_state(tenant_id, Backend::Sqlite, "migrating").await?;
@@ -184,8 +199,9 @@ impl ProxyServer {
         let client = pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
         client
             .batch_execute(&format!(
-                "BEGIN; SET LOCAL ROLE \"{0}\"; SET LOCAL search_path TO \"{0}\", proxydb_fn",
-                home.schema
+                "BEGIN; {1}SET LOCAL search_path TO \"{0}\", proxydb_fn",
+                home.schema,
+                crate::engine::postgres::set_role(&home.schema, cluster)
             ))
             .await
             .map_err(|e| pg_err(ERR_SQL, e))?;

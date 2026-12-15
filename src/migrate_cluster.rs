@@ -29,10 +29,11 @@ pub(crate) fn cluster_target(target: &str) -> Option<&str> {
     target.strip_prefix("postgres:").filter(|c| !c.is_empty())
 }
 
-fn enter(schema: &str, read_only: bool) -> String {
+fn enter(schema: &str, cluster: &str, read_only: bool) -> String {
     format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ{}; SET LOCAL ROLE \"{schema}\"; SET LOCAL search_path TO \"{schema}\", proxydb_fn",
-        if read_only { " READ ONLY" } else { "" }
+        "BEGIN ISOLATION LEVEL REPEATABLE READ{}; {}SET LOCAL search_path TO \"{schema}\", proxydb_fn",
+        if read_only { " READ ONLY" } else { "" },
+        crate::engine::postgres::set_role(schema, cluster)
     )
 }
 
@@ -60,8 +61,8 @@ impl ProxyServer {
         if t.cluster == target {
             return Err(format!("{ERR_VALIDATION}{tenant_id} is already on cluster {target}"));
         }
-        let src_pool = self.cluster_engine(&t.cluster)?.pool().clone();
-        let dst_pool = self.cluster_engine(target)?.pool().clone();
+        let src_pool = self.cluster_engine(&t.cluster).await?.pool().clone();
+        let dst_pool = self.cluster_engine(target).await?.pool().clone();
         if commit {
             self.registry_ref().set_backend_state(tenant_id, Backend::Postgres, "migrating").await?;
             self.drain_transactions(tenant_id).await;
@@ -69,7 +70,7 @@ impl ProxyServer {
         let started = Instant::now();
         // A schema left on the target by an earlier move away goes first.
         let _ = self.registry_ref().drop_pg_home(tenant_id, target).await;
-        let outcome = self.copy_between(&t.schema, tenant_id, target, schema, &src_pool, &dst_pool, commit).await;
+        let outcome = self.copy_between(&t.schema, tenant_id, (&t.cluster, target), schema, (&src_pool, &dst_pool), commit).await;
         let switched = matches!(&outcome, Ok(r) if commit && r.blockers.is_empty());
         if switched {
             self.registry_ref().set_cluster(tenant_id, target).await?;
@@ -85,19 +86,17 @@ impl ProxyServer {
         Ok(report)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn copy_between(
+        async fn copy_between(
         &self,
         schema_name: &str,
         tenant_id: &str,
-        target: &str,
+        (source, target): (&str, &str),
         schema: &TargetSchema,
-        src_pool: &deadpool_postgres::Pool,
-        dst_pool: &deadpool_postgres::Pool,
+        (src_pool, dst_pool): (&deadpool_postgres::Pool, &deadpool_postgres::Pool),
         commit: bool,
     ) -> Result<MoveReport, String> {
         let src = src_pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-        src.batch_execute(&enter(schema_name, true)).await.map_err(|e| pg_err(ERR_SQL, e))?;
+        src.batch_execute(&enter(schema_name, source, true)).await.map_err(|e| pg_err(ERR_SQL, e))?;
         let result = async {
             let version: i64 = src
                 .query_opt("SELECT COALESCE(MAX(version), 0)::int8 FROM schema_migrations", &[])
@@ -113,7 +112,7 @@ impl ProxyServer {
             }
             self.registry_ref().create_pg_home(tenant_id, target).await?;
             let dst = dst_pool.get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-            dst.batch_execute(&enter(schema_name, false)).await.map_err(|e| pg_err(ERR_SQL, e))?;
+            dst.batch_execute(&enter(schema_name, target, false)).await.map_err(|e| pg_err(ERR_SQL, e))?;
             let copied = self.copy_tables(&src, &dst, schema, version).await;
             let finish = match &copied {
                 Ok(r) if commit && r.blockers.is_empty() => "COMMIT",
@@ -228,8 +227,8 @@ impl ProxyServer {
         if t.backend != Backend::Postgres {
             return Err(format!("{ERR_VALIDATION}{tenant_id} is not on Postgres"));
         }
-        let client = self.cluster_engine(&t.cluster)?.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-        client.batch_execute(&enter(&t.schema, true)).await.map_err(|e| pg_err(ERR_SQL, e))?;
+        let client = self.cluster_engine(&t.cluster).await?.pool().get().await.map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
+        client.batch_execute(&enter(&t.schema, &t.cluster, true)).await.map_err(|e| pg_err(ERR_SQL, e))?;
         let result = async {
             let mut text = String::new();
             let tables: Vec<String> = client

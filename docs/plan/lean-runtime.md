@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C, L4, L5, L6. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3, C, L4, L5, L6, L7 (proxydb's side). Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -576,6 +576,71 @@ restart is undone (fails when handled as a move from SQLite). The digest
 itself: order-free, and a 0.01 change shows (`migrate_cluster::tests`).
 
 ### L7: a tenant on an external Postgres server (§7a)
+
+- [x] `external_register` (check, or check and save), `external_status`,
+  `external_remove`: admin callers, appended to the trait.
+- [x] TLS required and verified against the customer's CA; plain text
+  refused.
+- [x] The URL sealed with `PROXYDB_SECRET_KEY` (AES-256-GCM); the row holds
+  `login@host:port/db` for display.
+- [x] No `CREATE ROLE`: the login owns the tenant's schema; no `SET ROLE`.
+- [x] A small pool per external tenant, reaped as every other; a circuit
+  breaker per external server.
+- [x] Moves onto and off it through `engine_migrate`
+  (`postgres:ext:<tenant>`), from SQLite or from our Postgres.
+- [ ] works-admin: the registration screen, the `external_database`
+  entitlement check (D10), the tenant shown as external, and skipping it
+  in the snapshot sweep.
+- [ ] works-core / works-server / works-ui: the catalogued sentence for
+  "external database unreachable" and its banner (en, id).
+
+Done in proxydb 2026-12-14, with these changes from §7a:
+- **A CA is required**: verifying against public roots would need a
+  root-store crate. A managed Postgres (RDS, Cloud SQL, Supabase…)
+  publishes its CA bundle, and that is what the customer pastes.
+- **The whole URL is sealed**, not the password alone, and there's no
+  secret-file reference: one way to hold it. Rotating the password is
+  `external_register` again. While the tenant lives there it may change
+  only the credentials and CA; another host or database is a move.
+- **`proxydb_fn` is created in their database**: the check requires that
+  the login may create schemas in it, which the tenant's own schema needs
+  anyway. Their `public` schema is left alone. pgvector is reported, and
+  created if the login may.
+- **The engine is built on first use**, from the registry. A proxydb
+  boots whether or not customers' servers answer, and one without
+  `PROXYDB_SECRET_KEY` fails only those tenants' requests, saying why.
+- **The breaker**: 3 failed connects in a row open it for
+  `PROXYDB_PG_EXTERNAL_BACKOFF_SECS` (30). While it is open, requests fail
+  at once with `ERR_DB_CONNECT external database unreachable: <cause>`.
+  Then one request tries again. Connects time out at 3 s, inside the 5 s
+  checkout deadline.
+- **`external_remove` leaves their schema**: after a move off, the data on
+  their server is theirs to drop.
+- `tenant_info`/`tenant_status` are unchanged on the wire. `external_status`
+  is works-admin's view (server, version, pgvector, breaker, last error).
+
+Tests (`tests/external.rs`, a TLS Postgres on :5437 and a login that owns
+one database and nothing else):
+- A check reports the version and saves nothing.
+- These are refused, and nothing is saved: a certificate from another CA,
+  a server without TLS (the test fails with `sslmode` prefer), a login
+  that may not create schemas, and a CA that isn't PEM.
+- A Postgres tenant moves onto its server and back:
+  - another tenant's move there is refused;
+  - the password is in neither column;
+  - rows land in a schema the login owns, and writes, transactions and
+    batches work there;
+  - a restart finds the tenant again, and one without the key says why;
+  - removing the registration is refused until the tenant has moved off.
+- A SQLite tenant moves straight to its server.
+- A server that stops letting us in fails only its tenant, and after 3
+  tries fails it in under 50 ms naming the cause (fails with the breaker
+  disabled); the neighbour is unaffected, and the tenant heals after the
+  back-off.
+
+Each test has a mutation that fails it: TLS not required, the breaker
+never opening, `SET ROLE` on external, no ownership check, the URL stored
+in clear. Sealing itself: `secret::tests`.
 
 ## 5. Multi-connection SQLite: readers beside the writer
 
