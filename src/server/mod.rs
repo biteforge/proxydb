@@ -31,8 +31,8 @@ use crate::engine::translate::reads_only;
 use crate::{
     ERR_DB_BUILD,
     validate_tenant_id, BatchResult, DatabaseProxy, DatabaseProxyRequest, DatabaseProxyResponse, ExecuteResult,
-    EngineJob, MaintenanceRequest, Preflight, ProxyValue, ResultSet, TargetSchema, TenantInfo, TenantStatus,
-    ERR_DB_CONNECT, ERR_FORBIDDEN,
+    CommitStatus, EngineJob, MaintenanceRequest, Preflight, ProxyValue, ResultSet, TargetSchema, TenantInfo, TenantStatus,
+    ERR_DB_CONNECT, ERR_FORBIDDEN, ERR_SQL,
     ERR_TENANT_MAINTENANCE, ERR_TX_NOT_FOUND, ERR_VALIDATION,
 };
 
@@ -80,6 +80,10 @@ pub struct ProxyServer {
     // Requests served at once that may wait on a tenant (lean-runtime L1);
     // None = no cap. Shared by every connection.
     inflight: Option<Arc<tokio::sync::Semaphore>>,
+    // Commit keys (lean-runtime C): how long they are kept, and when each
+    // tenant's old keys were last pruned.
+    commit_key_ttl: Duration,
+    commit_prunes: Arc<DashMap<String, Instant>>,
 }
 
 /// Who a client certificate (DER) says the caller is: its first URI SAN,
@@ -127,6 +131,8 @@ impl ProxyServer {
             registry: Arc::new(Registry::sqlite_only(data_dir)),
             tx_sessions: Arc::new(DashMap::new()),
             inflight: None,
+            commit_key_ttl: Duration::from_secs(24 * 3600),
+            commit_prunes: Arc::new(DashMap::new()),
             caller: None,
             access: Arc::new(AccessPolicy::default()),
         }
@@ -225,6 +231,7 @@ impl ProxyServer {
             pg.set_replica_poll(t.pg_replica_poll);
         }
         self.inflight = (t.max_inflight > 0).then(|| Arc::new(tokio::sync::Semaphore::new(t.max_inflight)));
+        self.commit_key_ttl = t.commit_key_ttl;
         self
     }
 
@@ -325,6 +332,8 @@ impl ProxyServer {
             registry: Arc::new(Registry::with_postgres(pool, data_dir, unknown)),
             tx_sessions: Arc::new(DashMap::new()),
             inflight: None,
+            commit_key_ttl: Duration::from_secs(24 * 3600),
+            commit_prunes: Arc::new(DashMap::new()),
             caller: None,
             access: Arc::new(AccessPolicy::default()),
         };
@@ -978,6 +987,139 @@ impl DatabaseProxy for ProxyServer {
         }
         .await;
         Self::finish_request("clear_maintenance", result, start.elapsed())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, _ctx, statements, key), fields(tenant_id = %tenant_id, statement_count = statements.len()))]
+    async fn execute_batch_keyed(
+        self,
+        _ctx: context::Context,
+        tenant_id: String,
+        statements: Vec<(String, Vec<ProxyValue>)>,
+        key: String,
+    ) -> Result<BatchResult, String> {
+        let start = Instant::now();
+        let _admitted = self.admit().await;
+        let result = async {
+            validate_commit_key(&key)?;
+            for (sql, _) in &statements {
+                self.check_limits(sql)?;
+            }
+            let (t, engine) = self.engine_for_access(&tenant_id, Access::Write).await?;
+            if statements.len() > MAX_BATCH_STATEMENTS {
+                return Err(format!(
+                    "{ERR_VALIDATION}batch of {} statements exceeds the {MAX_BATCH_STATEMENTS}-statement limit",
+                    statements.len()
+                ));
+            }
+            let n = statements.len();
+            let now = crate::util::now_millis() as i64;
+            let mut all = statements;
+            all.push((COMMITS_TABLE_SQL.into(), vec![]));
+            if self.claim_commit_prune(&tenant_id) {
+                let cutoff = now - self.commit_key_ttl.as_millis() as i64;
+                all.push((COMMITS_PRUNE_SQL.into(), vec![ProxyValue::Integer(cutoff)]));
+            }
+            all.push((COMMITS_INSERT_SQL.into(), vec![ProxyValue::Text(key.clone()), ProxyValue::Integer(now)]));
+            let total = all.len();
+            match engine.batch(&t, &all).await {
+                Ok(mut b) => {
+                    b.results.truncate(n);
+                    Ok(b)
+                }
+                Err(e) if is_used_key(&e) => Err(format!(
+                    "{ERR_SQL}commit key {key} was already used: the batch that carried it committed, and this one wrote nothing"
+                )),
+                // Count only the caller's statements in "statement i of n".
+                Err(e) => Err(e.replace(&format!(" of {total})"), &format!(" of {n})"))),
+            }
+        }
+        .await;
+        if let Ok(b) = &result {
+            record_result_bytes(b.results.iter().map(ResultSet::approx_bytes).sum());
+        }
+        Self::finish_request("execute_batch_keyed", result, start.elapsed())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, _ctx, key), fields(tenant_id = %tenant_id))]
+    async fn commit_status(self, _ctx: context::Context, tenant_id: String, key: String) -> Result<CommitStatus, String> {
+        let start = Instant::now();
+        let _admitted = self.admit().await;
+        let result = async {
+            validate_commit_key(&key)?;
+            let (t, engine) = self.engine_for_access(&tenant_id, Access::Read(COMMITS_LOOKUP_SQL)).await?;
+            let lookup = (COMMITS_LOOKUP_SQL.to_string(), vec![ProxyValue::Text(key)]);
+            // Through the write path, as a one-statement batch: it waits for
+            // the tenant's writer, so a batch still running (its caller gone)
+            // has finished, one way or the other, before the answer. On
+            // Postgres that also reads the primary, never a lagging replica.
+            // A tenant whose writes are refused (read_only) is read directly.
+            let rows = match engine.batch(&t, std::slice::from_ref(&lookup)).await {
+                Ok(mut b) => b.results.pop().map(|r| r.rows).unwrap_or_default(),
+                Err(e) if is_missing_commits_table(&e) => return Ok(CommitStatus::Unknown),
+                Err(_) => match engine.query(&t, &lookup.0, &lookup.1).await {
+                    Ok(r) => r.rows,
+                    Err(e) if is_missing_commits_table(&e) => return Ok(CommitStatus::Unknown),
+                    Err(e) => return Err(e),
+                },
+            };
+            Ok(match rows.first().and_then(|r| r.first()) {
+                Some(ProxyValue::Integer(at_ms)) => CommitStatus::Committed { at_ms: *at_ms },
+                _ => CommitStatus::Unknown,
+            })
+        }
+        .await;
+        Self::finish_request("commit_status", result, start.elapsed())
+    }
+}
+
+// ---------------------------------------------------------
+// Commit keys (lean-runtime C)
+// ---------------------------------------------------------
+// A keyed batch carries three more statements, after the caller's and in
+// the same transaction: the table (cheap when it exists, and it follows a
+// tenant across an engine move), an hourly prune, and the key itself. `$n`
+// placeholders work on both engines.
+const COMMITS_TABLE_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS _proxydb_commits (commit_key TEXT PRIMARY KEY, at_ms BIGINT NOT NULL)";
+const COMMITS_PRUNE_SQL: &str = "DELETE FROM _proxydb_commits WHERE at_ms < $1";
+const COMMITS_INSERT_SQL: &str = "INSERT INTO _proxydb_commits (commit_key, at_ms) VALUES ($1, $2)";
+const COMMITS_LOOKUP_SQL: &str = "SELECT at_ms FROM _proxydb_commits WHERE commit_key = $1";
+const COMMIT_PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+fn validate_commit_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!("{ERR_VALIDATION}a commit key is 1 to 128 printable ASCII characters"));
+    }
+    Ok(())
+}
+
+// The key's INSERT hit an existing key: SQLite's and Postgres's wording.
+fn is_used_key(e: &str) -> bool {
+    e.contains("_proxydb_commits") && (e.contains("UNIQUE constraint failed") || e.contains("duplicate key"))
+}
+
+fn is_missing_commits_table(e: &str) -> bool {
+    e.contains("_proxydb_commits") && (e.contains("no such table") || e.contains("does not exist"))
+}
+
+impl ProxyServer {
+    // Whether this tenant's old keys are due a prune; claims the prune if so.
+    fn claim_commit_prune(&self, tenant_id: &str) -> bool {
+        let now = Instant::now();
+        let mut due = false;
+        self.commit_prunes
+            .entry(tenant_id.to_string())
+            .and_modify(|at| {
+                if now.duration_since(*at) >= COMMIT_PRUNE_EVERY {
+                    *at = now;
+                    due = true;
+                }
+            })
+            .or_insert_with(|| {
+                due = true;
+                now
+            });
+        due
     }
 }
 

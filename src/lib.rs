@@ -260,6 +260,16 @@ pub struct EngineJob {
 // and sample/client/client.rs keeps its own hand-duplicated copy — inserting
 // a method in the middle would silently shift discriminants for every
 // method declared after it.
+/// What `commit_status` knows about a commit key (lean-runtime C).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum CommitStatus {
+    /// The batch carrying the key committed, at this time (ms since epoch).
+    Committed { at_ms: i64 },
+    /// No batch with this key is known to have committed: proxydb never saw
+    /// the key, or saw it longer ago than `PROXYDB_COMMIT_KEY_TTL_HOURS`.
+    Unknown,
+}
+
 #[tarpc::service]
 pub trait DatabaseProxy {
     async fn execute_query(
@@ -319,6 +329,19 @@ pub trait DatabaseProxy {
     async fn engine_preflight(tenant_id: String, target: String, schema: TargetSchema) -> Result<Preflight, String>;
     async fn engine_migrate(tenant_id: String, target: String, schema: TargetSchema, preflight_hash: String) -> Result<String, String>;
     async fn engine_job(job_id: String) -> Result<EngineJob, String>;
+    // A batch that also records `key`, inside its own transaction (lean-
+    // runtime C): the key exists exactly when the batch committed. A key used
+    // a second time fails the batch with ERR_SQL and writes nothing, so a
+    // batch resent after an unknown outcome can't apply twice.
+    async fn execute_batch_keyed(
+        tenant_id: String,
+        statements: Vec<(String, Vec<ProxyValue>)>,
+        key: String,
+    ) -> Result<BatchResult, String>;
+    // Whether the batch carrying `key` committed. Waits for a batch still
+    // running on the tenant. `Unknown` covers a key never seen and one older
+    // than PROXYDB_COMMIT_KEY_TTL_HOURS, which has been pruned.
+    async fn commit_status(tenant_id: String, key: String) -> Result<CommitStatus, String>;
 }
 
 // ---------------------------------------------------------

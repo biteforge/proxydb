@@ -8,7 +8,7 @@
 // deserialization beyond `ProxyValue` itself (that's sqlx's derive-macro
 // territory, intentionally out of scope).
 
-use crate::{DatabaseProxyClient, ExecuteResult, ProxyValue, ResultSet};
+use crate::{BatchResult, CommitStatus, DatabaseProxyClient, ExecuteResult, ProxyValue, ResultSet};
 use anyhow::Context as _;
 use std::sync::Arc;
 use tarpc::context;
@@ -265,6 +265,36 @@ fn channel_lost(e: &tarpc::client::RpcError) -> bool {
     matches!(e, tarpc::client::RpcError::Shutdown | tarpc::client::RpcError::Channel(_) | tarpc::client::RpcError::Send(_))
 }
 
+/// The outcome of [`ProxyClient::batch_with_key`].
+#[derive(Debug)]
+pub enum KeyedBatch {
+    /// Committed, with every statement's result.
+    Done(BatchResult),
+    /// Committed (proxydb says so), but the results were lost with the
+    /// channel. Read back whatever is needed.
+    CommittedResultsLost { at_ms: i64 },
+}
+
+/// A fresh commit key: 128 random bits as hex. Random from the standard
+/// library's per-process hasher keys plus a clock and a counter, so the
+/// client-only build needs no RNG crate.
+pub fn new_commit_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let half = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.write_u64(n);
+        h.write_u64(nanos);
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(1), half(2))
+}
+
 /// Ergonomic wrapper around a raw `DatabaseProxyClient` bound to one tenant.
 /// Autocommit only — for a multi-statement interactive transaction, use
 /// `begin()`.
@@ -359,6 +389,41 @@ impl ProxyClient {
             .execute_script(context::current(), self.tenant_id.clone(), sql.to_string())
             .await?
             .map_err(anyhow::Error::msg)
+    }
+
+    /// Runs `statements` as one atomic batch under a fresh commit key
+    /// ([`new_commit_key`]). See [`Self::batch_with_key`].
+    pub async fn batch_keyed(&self, statements: Vec<(String, Vec<ProxyValue>)>) -> anyhow::Result<KeyedBatch> {
+        self.batch_with_key(&new_commit_key(), statements).await
+    }
+
+    /// Runs `statements` as one atomic batch that also records `key`
+    /// (lean-runtime C). When the answer is lost (the channel died with the
+    /// call in flight) it asks proxydb, once the channel is back, whether the
+    /// batch committed: [`KeyedBatch::CommittedResultsLost`] if it did, an
+    /// error saying it did not otherwise, after which sending it again, even
+    /// with the same key, is safe. Never resent by itself.
+    pub async fn batch_with_key(&self, key: &str, statements: Vec<(String, Vec<ProxyValue>)>) -> anyhow::Result<KeyedBatch> {
+        let sent = self
+            .inner()
+            .await?
+            .execute_batch_keyed(context::current(), self.tenant_id.clone(), statements, key.to_string())
+            .await;
+        let lost = match sent {
+            Ok(answer) => return answer.map(KeyedBatch::Done).map_err(anyhow::Error::msg),
+            Err(e) => e,
+        };
+        let status = self
+            .inner()
+            .await?
+            .commit_status(context::current(), self.tenant_id.clone(), key.to_string())
+            .await
+            .map_err(|e| anyhow::anyhow!("the batch's answer was lost ({lost}), and so was the question whether it committed ({e})"))?
+            .map_err(anyhow::Error::msg)?;
+        match status {
+            CommitStatus::Committed { at_ms } => Ok(KeyedBatch::CommittedResultsLost { at_ms }),
+            CommitStatus::Unknown => anyhow::bail!("the batch did not commit (its answer was lost: {lost}); it is safe to send again"),
+        }
     }
 
     /// Opens an interactive transaction on this tenant. See `Transaction`'s

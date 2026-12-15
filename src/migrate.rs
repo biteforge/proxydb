@@ -352,7 +352,7 @@ impl ProxyServer {
     pub(crate) async fn copyable_tables(&self, src: &TenantRef) -> Result<(Vec<String>, Vec<String>), String> {
         let sqlite = self.sqlite_ref();
         let rows = sqlite
-            .query(src, "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", &[])
+            .query(src, "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_proxydb_commits' ORDER BY name", &[])
             .await?
             .rows;
         let all: Vec<(String, String)> = rows
