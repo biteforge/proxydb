@@ -33,7 +33,10 @@ rustls-pemfile = "2.2.0"
 axum = { version = "0.8.9", optional = true }
 # Local files only (Builder::new_local): remote, replication, sync and tls
 # would bring hyper-rustls 0.25, rustls 0.22 and webpki 0.102 for nothing.
-libsql = { version = "0.9.30", optional = true, default-features = false, features = ["core"] }
+# The synchronous API over libsql's C core (lean-runtime L3, D4): the same
+# libsql-ffi, file format and vector functions as the async `libsql` crate
+# it replaced, with calls run on blocking threads.
+rusqlite = { package = "libsql-rusqlite", version = "0.9.30", optional = true, default-features = false }
 dashmap = { version = "6.1.0", optional = true }
 serde_json = { version = "1.0.150", optional = true }
 futures = { version = "0.3.32", optional = true }
@@ -75,7 +78,7 @@ postgres = [
 mimalloc = ["dep:mimalloc"]
 server = [
     "dep:axum",
-    "dep:libsql",
+    "dep:rusqlite",
     "dep:dashmap",
     "dep:serde_json",
     "dep:futures",

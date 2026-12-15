@@ -413,7 +413,7 @@ impl ProxyServer {
     /// SQLite's own allocations across every tenant connection: (now, peak).
     pub fn sqlite_memory_bytes(&self) -> (i64, i64) {
         // SAFETY: plain reads of SQLite's global allocation counters.
-        unsafe { (libsql::ffi::sqlite3_memory_used(), libsql::ffi::sqlite3_memory_highwater(0)) }
+        unsafe { (rusqlite::ffi::sqlite3_memory_used(), rusqlite::ffi::sqlite3_memory_highwater(0)) }
     }
 
     pub fn cached_tenant_count(&self) -> usize {
@@ -1037,16 +1037,14 @@ pub async fn serve_connection<T>(
 /// Sets SQLite's process-wide soft heap limit (`PROXYDB_SQLITE_HEAP_MB`):
 /// past it, page caches recycle their own pages instead of growing.
 ///
-/// libsql configures SQLite's threading mode once, on the first database
-/// it opens, and asserts that SQLite wasn't initialised before then. Any
-/// SQLite call initialises it, this one included, so an in-memory database
-/// is opened first to let libsql do its setup.
+/// A connection is opened first, so SQLite's initialisation (and the
+/// threading check that comes with it) happens before the limit is set.
 pub async fn set_sqlite_heap_limit(bytes: u64) -> Result<(), String> {
-    libsql::Builder::new_local(":memory:").build().await.map_err(|e| format!("{ERR_DB_BUILD}{e}"))?;
+    rusqlite::Connection::open_in_memory().map_err(|e| format!("{ERR_DB_BUILD}{e}"))?;
     // SAFETY: a plain setter on SQLite's global allocator state, after libsql
     // has initialised it.
     unsafe {
-        libsql::ffi::sqlite3_soft_heap_limit64(bytes as i64);
+        rusqlite::ffi::sqlite3_soft_heap_limit64(bytes as i64);
     }
     Ok(())
 }

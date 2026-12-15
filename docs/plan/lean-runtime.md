@@ -1,6 +1,6 @@
 # proxydb: a lean runtime, and more than one connection per database
 
-Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
+Status: plan, 2026-12-14; decisions D1–D12 answered the same day (§3). Built so far: §0, phase R, L0, L1, L2, L3. Order: R, L0, L1, L2, L3, C, L4, L5, L6, L7.
 
 ## Context
 
@@ -355,33 +355,64 @@ forgetting), and `tuning` unit tests for the new variables.
 
 ### L3: SQLite off the async workers, on libsql-rusqlite (D4)
 
-- [ ] Swap `libsql` (the async wrapper) for `libsql-rusqlite`. The pinned
+- [x] Swap `libsql` (the async wrapper) for `libsql-rusqlite`. The pinned
       versions must share the same `libsql-ffi`, so the C core and the file
       format don't change. Open each connection with
       `Connection::open_with_flags`, apply the same PRAGMAs, and set every
       transaction to an explicit drop behaviour (no panicking rollback,
       §2a). `ProxyValue` ↔ `rusqlite::types::Value` mapping keeps today's
       Decimal → REAL rule.
-- [ ] Gate: `tests/sqlite_search.rs` (FTS5, vector type, functions, vector
+- [x] Gate: `tests/sqlite_search.rs` (FTS5, vector type, functions, vector
       index, shadow-table names), `tests/migrate.rs`, `tests/snapshots.rs`,
       and works-core's `proxydb_backend` test against a local checkout.
       Then open a copy of every stack tenant file read-only and run
       `PRAGMA integrity_check` (on copies only: never the live files).
-- [ ] Every SQLite call (open, query/execute/batch/script, the tx steps,
+- [x] Every SQLite call (open, query/execute/batch/script, the tx steps,
       snapshot `VACUUM INTO`, checkpoints) runs in `spawn_blocking`. The
       whole statement runs inside the closure, including collecting its
       rows, so nothing crosses the thread boundary but the `ResultSet`.
       libsql's local futures finish without ever yielding, so
       With rusqlite (D4) the closure is plain sync code.
-- [ ] The blocking pool is bounded: `max_blocking_threads` =
+- [x] The blocking pool is bounded: `max_blocking_threads` =
       `PROXYDB_SQLITE_MAX_OPEN` + 4. One connection is used by only one
       thread at a time anyway (the tenant mutex), so more threads than
       connections buy nothing.
-- [ ] rusqlite's `prepare_cached` per connection, capacity
+- [x] rusqlite's `prepare_cached` per connection, capacity
       `PROXYDB_SQLITE_STMT_CACHE` (default 64, `small` 32). Schema
       changes (`execute_script`) clear that tenant's cache.
-- [ ] Test: a deliberately slow tenant query (a recursive CTE) doesn't hold
+- [x] Test: a deliberately slow tenant query (a recursive CTE) doesn't hold
       up another tenant's requests on a `worker_threads = 1` runtime.
+
+Done 2026-12-14, with these changes from the list above:
+- **No transaction objects.** Transactions are BEGIN IMMEDIATE / COMMIT /
+  ROLLBACK sent on the connection, ended by `end_tx`. Nothing panics on
+  Drop. A connection that can't be rolled back is **closed** (SQLite rolls
+  the transaction back), not leaked, so a wedged tenant recovers at its
+  next request instead of at the next restart.
+- **`run` leaves every connection in autocommit.** If a call leaves a
+  transaction open (a script that BEGINs and stops), it is rolled back.
+  An interactive transaction dropped without an end is rolled back before
+  its lock goes.
+- **The old error wording is kept** (`sql_text`): works-core's ledger
+  guards match inside ``SQLite failure: `…` ``.
+- **The number of SQLite calls running at once is capped**
+  (`PROXYDB_SQLITE_THREADS`, default the usable cores). The bench showed
+  why: uncapped, parallel aggregates at 0.5 vCPU pushed read p99 from
+  55 ms to 111–194 ms through CFS throttling. The slot is taken after the
+  tenant lock, so a call waiting on a lock holds no slot.
+  `max_blocking_threads` stays `max_open` + 8 and caps only the pool.
+- The statement cache is also flushed after each `execute_script`.
+
+Gate: `tests/sqlite_search.rs` (FTS5, vector type, vector index),
+`tests/migrate.rs` and `tests/snapshots.rs` pass. works-core's
+`proxydb_backend` passes against this branch (6/6, ledger triggers and
+libsql vector search included). Copies of the 7 stack tenant files pass
+`PRAGMA integrity_check` with the new engine (`tests/integrity.rs`,
+ignored, pointed at a directory of copies). New tests: a slow query on one
+tenant doesn't hold up another on a one-thread runtime (this fails when
+SQLite runs inline), a dropped transaction rolls back and frees its
+tenant, a script left in a transaction is rolled back, a cached statement
+sees a schema change, and the error wording.
 
 ### L4: readers beside the writer (multi-connection SQLite, §5)
 

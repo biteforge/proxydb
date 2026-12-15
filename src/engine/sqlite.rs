@@ -1,10 +1,16 @@
 // ---------------------------------------------------------
 // The SQLite engine: one libsql file per tenant
 // ---------------------------------------------------------
-// `<data_dir>/<tenant_id>.db`, opened on first use and cached. This is the
-// engine proxydb has always had, moved here from lib.rs unchanged in
-// behaviour (docs/plan/postgres.md Phase 0).
+// `<data_dir>/<tenant_id>.db`, opened on first use and cached.
+//
+// Since lean-runtime L3 the engine speaks libsql-rusqlite (the synchronous
+// API over the same libsql C core and file format, vectors included), and
+// every SQLite call runs on a blocking thread, never on the async workers:
+// a long `GROUP BY` on one tenant no longer stalls point reads on others.
+// Transactions are plain BEGIN / COMMIT / ROLLBACK on the connection, so
+// there is no transaction object whose Drop can panic (§2a).
 
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,8 +18,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use libsql::{Builder, Connection, Transaction, TransactionBehavior, Value};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
 use super::{Engine, EngineTx};
 use super::too_large;
@@ -21,57 +28,68 @@ use crate::registry::TenantRef;
 use crate::server::tuning::SqliteOptions;
 use crate::util::now_millis;
 use crate::{
-    BatchResult, ExecuteResult, ProxyValue, ResultSet, ERR_DB_BUILD, ERR_DB_CONNECT, ERR_SQL, ERR_TX_BEGIN,
-    ERR_TX_COMMIT, ERR_TX_ROLLBACK,
+    BatchResult, ExecuteResult, ProxyValue, ResultSet, ERR_DB_BUILD, ERR_SQL, ERR_TX_BEGIN, ERR_TX_COMMIT,
+    ERR_TX_ROLLBACK,
 };
 
-impl From<&ProxyValue> for Value {
-    fn from(v: &ProxyValue) -> Self {
-        match v {
-            ProxyValue::Null => Value::Null,
-            ProxyValue::Integer(i) => Value::Integer(*i),
-            ProxyValue::Real(f) => Value::Real(*f),
-            ProxyValue::Text(s) => Value::Text(s.clone()),
-            ProxyValue::Blob(b) => Value::Blob(b.clone()),
-            // SQLite has no decimal type; its tenants keep REAL storage
-            // (docs/plan/postgres.md §6a).
-            ProxyValue::Decimal(d) => d.trim().parse().map_or_else(|_| Value::Text(d.clone()), Value::Real),
-        }
+fn to_value(v: &ProxyValue) -> Value {
+    match v {
+        ProxyValue::Null => Value::Null,
+        ProxyValue::Integer(i) => Value::Integer(*i),
+        ProxyValue::Real(f) => Value::Real(*f),
+        ProxyValue::Text(s) => Value::Text(s.clone()),
+        ProxyValue::Blob(b) => Value::Blob(b.clone()),
+        // SQLite has no decimal type; its tenants keep REAL storage
+        // (docs/plan/postgres.md §6a).
+        ProxyValue::Decimal(d) => d.trim().parse().map_or_else(|_| Value::Text(d.clone()), Value::Real),
     }
 }
 
-impl From<Value> for ProxyValue {
-    fn from(v: Value) -> Self {
-        match v {
-            Value::Null => ProxyValue::Null,
-            Value::Integer(i) => ProxyValue::Integer(i),
-            Value::Real(f) => ProxyValue::Real(f),
-            Value::Text(s) => ProxyValue::Text(s),
-            Value::Blob(b) => ProxyValue::Blob(b),
-        }
+fn from_value(v: Value) -> ProxyValue {
+    match v {
+        Value::Null => ProxyValue::Null,
+        Value::Integer(i) => ProxyValue::Integer(i),
+        Value::Real(f) => ProxyValue::Real(f),
+        Value::Text(s) => ProxyValue::Text(s),
+        Value::Blob(b) => ProxyValue::Blob(b),
     }
 }
 
-fn to_libsql_params(params: &[ProxyValue]) -> Vec<Value> {
-    params.iter().map(Value::from).collect()
+fn params(values: &[ProxyValue]) -> rusqlite::ParamsFromIter<Vec<Value>> {
+    rusqlite::params_from_iter(values.iter().map(to_value).collect::<Vec<_>>())
+}
+
+// The wording libsql's async API used, which callers have seen since the
+// start: `SQLite failure: `<message>``, and "Execute returned rows".
+fn sql_text(e: &rusqlite::Error) -> String {
+    match e {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => format!("SQLite failure: `{msg}`"),
+        rusqlite::Error::SqliteFailure(err, None) => format!("SQLite failure: `{err}`"),
+        rusqlite::Error::ExecuteReturnedResults => "Execute returned rows".into(),
+        other => other.to_string(),
+    }
+}
+
+fn sql_err(e: rusqlite::Error) -> String {
+    format!("{ERR_SQL}{}", sql_text(&e))
 }
 
 // ---------------------------------------------------------
 // Per-tenant connection state
 // ---------------------------------------------------------
-// One shared, cached `Connection` per tenant, guarded by a Mutex so a batch
-// gets exclusive access to run BEGIN...COMMIT/ROLLBACK without another
-// concurrent request interleaving on the same handle. `last_accessed` is used
-// by the idle-eviction sweep.
+// One cached `Connection` per tenant, guarded by a Mutex so a batch gets
+// exclusive access to run BEGIN...COMMIT/ROLLBACK without another request
+// interleaving on the same handle. `last_accessed` is used by the
+// idle-eviction sweep.
 enum TenantState {
     Empty,
-    Ready(Connection),
+    Ready(Box<Connection>),
 }
 
 struct TenantEntry {
-    // Arc'd so begin can take an *owned* lock guard (`lock_owned()`) that
-    // outlives a single RPC call and is stashed inside the transaction across
-    // the several round-trips an interactive transaction spans.
+    // Arc'd so a request can take an *owned* guard (`lock_owned()`), move it
+    // to a blocking thread, and, for an interactive transaction, keep it
+    // across the several round trips the transaction spans.
     state: Arc<Mutex<TenantState>>,
     last_accessed: AtomicU64,
 }
@@ -89,8 +107,114 @@ impl TenantEntry {
     }
 }
 
+// What a blocking thread needs to open a tenant's connection.
+#[derive(Clone)]
+struct Opener {
+    path: PathBuf,
+    cache_kb: u64,
+    temp_store_file: bool,
+    // Prepared statements kept per connection (PROXYDB_SQLITE_STMT_CACHE).
+    // works-core sends the same statements over and over; a hit skips
+    // parsing and planning.
+    stmt_cache: usize,
+}
+
+impl Opener {
+    // The tenant's connection, opened and tuned on first use. Runs on a
+    // blocking thread, under the tenant's lock.
+    fn ready<'a>(&self, tenant_id: &str, state: &'a mut TenantState) -> Result<&'a mut Connection, String> {
+        if let TenantState::Empty = state {
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(&self.path, flags).map_err(|e| format!("{ERR_DB_BUILD}{}", sql_text(&e)))?;
+            conn.set_prepared_statement_cache_capacity(self.stmt_cache);
+            // One round trip for every setting (lean-runtime L1):
+            // - WAL: readers don't block the writer, nor it them.
+            // - synchronous NORMAL: safe with WAL, far fewer fsyncs.
+            // - temp_store: sorts and temporary indexes in RAM, or in files on
+            //   the `small` profile, where a big sort must not eat the budget.
+            // - cache_size: this connection's page cache (PROXYDB_SQLITE_CACHE_KB).
+            // - busy_timeout: queue for 5 s on a busy file instead of failing.
+            // - foreign_keys: off by default in SQLite and per connection, so
+            //   this is the only place it can be set. Without it a declared
+            //   FOREIGN KEY is inert. (T0.1; works-core and works-desktop do
+            //   the same.)
+            let settings = format!(
+                "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = {}; \
+                 PRAGMA cache_size = -{}; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
+                if self.temp_store_file { "FILE" } else { "MEMORY" },
+                self.cache_kb.max(64)
+            );
+            if let Err(e) = conn.execute_batch(&settings) {
+                tracing::warn!(tenant_id, error = %e, "failed to apply connection settings");
+            }
+            *state = TenantState::Ready(Box::new(conn));
+        }
+        match state {
+            TenantState::Ready(conn) => Ok(conn),
+            TenantState::Empty => unreachable!("opened above"),
+        }
+    }
+}
+
+// Runs `f` on a blocking thread once one of the `slots` is free. A panic in
+// it is an error for this request only, as on the async side (phase R).
+async fn blocking<R: Send + 'static>(
+    slots: &Arc<Semaphore>,
+    f: impl FnOnce() -> Result<R, String> + Send + 'static,
+) -> Result<R, String> {
+    let slot = match slots.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let _waiting = SqliteQueued::start();
+            slots.clone().acquire_owned().await.map_err(|e| format!("{ERR_SQL}{e}"))?
+        }
+    };
+    let f = move || {
+        let _slot = slot;
+        f()
+    };
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("{ERR_SQL}the SQLite call failed: {e}")),
+    }
+}
+
+// Requests waiting for a SQLite slot (`proxydb_sqlite_queued`).
+struct SqliteQueued;
+
+impl SqliteQueued {
+    fn start() -> Self {
+        metrics::gauge!("proxydb_sqlite_queued").increment(1.0);
+        SqliteQueued
+    }
+}
+
+impl Drop for SqliteQueued {
+    fn drop(&mut self) {
+        metrics::gauge!("proxydb_sqlite_queued").decrement(1.0);
+    }
+}
+
+// How many SQLite calls may run at once: PROXYDB_SQLITE_THREADS, or one per
+// core the process may use (`available_parallelism` reads the cgroup quota,
+// so half a vCPU is one).
+fn slot_count(threads: usize) -> usize {
+    if threads > 0 {
+        threads
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+}
+
 pub(crate) struct SqliteEngine {
     data_dir: PathBuf,
+    // Bounds the SQLite calls running at once (lean-runtime L3). Taken after
+    // the tenant's lock, held only while a call runs: a transaction between
+    // calls holds none.
+    slots: Arc<Semaphore>,
     connection_cache: Arc<DashMap<String, Arc<TenantEntry>>>,
     // What ends a transaction that must be undone. Always ROLLBACK, except
     // in the unit tests that make it fail on purpose (see `end_tx`).
@@ -103,6 +227,7 @@ impl SqliteEngine {
     pub(crate) fn new(data_dir: PathBuf) -> Self {
         SqliteEngine {
             data_dir,
+            slots: Arc::new(Semaphore::new(slot_count(0))),
             connection_cache: Arc::new(DashMap::new()),
             rollback_sql: "ROLLBACK",
             opts: SqliteOptions::default(),
@@ -110,6 +235,7 @@ impl SqliteEngine {
     }
 
     pub(crate) fn set_options(&mut self, opts: SqliteOptions) {
+        self.slots = Arc::new(Semaphore::new(slot_count(opts.threads)));
         self.opts = opts;
     }
 
@@ -133,10 +259,15 @@ impl SqliteEngine {
     // during graceful shutdown so committed data is flushed out of the WAL
     // file into the main database file before the process exits.
     pub(crate) async fn checkpoint_all(&self) {
-        for entry in self.connection_cache.iter() {
-            let guard = entry.value().state.lock().await;
-            if let TenantState::Ready(conn) = &*guard {
-                apply_pragma(conn, entry.key(), "PRAGMA wal_checkpoint(TRUNCATE);").await;
+        let tenants: Vec<String> = self.connection_cache.iter().map(|e| e.key().clone()).collect();
+        for tenant in tenants {
+            let result = self
+                .run(&tenant, |conn| {
+                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(sql_err)
+                })
+                .await;
+            if let Err(e) = result {
+                tracing::warn!(tenant_id = %tenant, error = %e, "WAL checkpoint failed");
             }
         }
     }
@@ -173,15 +304,10 @@ impl SqliteEngine {
             }
             let part = dir.join(format!("{tenant}.db.part"));
             let _ = std::fs::remove_file(&part);
-            let entry = self.tenant_entry(&tenant);
-            let result = async {
-                let mut guard = entry.state.lock().await;
-                let conn = self.get_or_open_connection(&tenant, &mut guard).await?;
-                let target = part.to_string_lossy().replace('\'', "''");
-                conn.execute(&format!("VACUUM INTO '{target}'"), ()).await.map_err(|e| format!("{ERR_SQL}{e}"))?;
-                Ok::<(), String>(())
-            }
-            .await;
+            let target = part.to_string_lossy().replace('\'', "''");
+            let result = self
+                .run(&tenant, move |conn| conn.execute_batch(&format!("VACUUM INTO '{target}'")).map_err(sql_err))
+                .await;
             match result.and_then(|()| std::fs::rename(&part, &dst).map_err(|e| e.to_string())) {
                 Ok(()) => copied += 1,
                 Err(e) => {
@@ -258,189 +384,129 @@ impl SqliteEngine {
         }
     }
 
-    // Returns the tenant's cached connection, opening + PRAGMA-tuning a new
-    // one on first access. Caller must already hold the tenant's state lock.
-    async fn get_or_open_connection(&self, tenant_id: &str, state: &mut TenantState) -> Result<Connection, String> {
-        if let TenantState::Ready(conn) = state {
-            return Ok(conn.clone());
+    fn opener(&self, tenant_id: &str) -> Opener {
+        Opener {
+            path: self.db_path(tenant_id),
+            cache_kb: self.opts.cache_kb,
+            temp_store_file: self.opts.temp_store_file,
+            stmt_cache: self.opts.stmt_cache,
         }
-
-        let db = Builder::new_local(&self.db_path(tenant_id))
-            .build()
-            .await
-            .map_err(|e| format!("{ERR_DB_BUILD}{e}"))?;
-
-        let new_conn = db.connect().map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
-
-        // One round trip for every setting (lean-runtime L1):
-        // - WAL: readers don't block the writer, nor it them.
-        // - synchronous NORMAL: safe with WAL, far fewer fsyncs.
-        // - temp_store: sorts and temporary indexes in RAM, or in files on the
-        //   `small` profile, where a big sort must not eat the budget.
-        // - cache_size: this connection's page cache (PROXYDB_SQLITE_CACHE_KB).
-        // - busy_timeout: queue for 5 s on a busy file instead of failing.
-        // - foreign_keys: off by default in SQLite and per connection, so this
-        //   is the only place it can be set. Without it a declared FOREIGN KEY
-        //   is inert. (T0.1; works-core and works-desktop do the same.)
-        let settings = format!(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = {}; \
-             PRAGMA cache_size = -{}; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
-            if self.opts.temp_store_file { "FILE" } else { "MEMORY" },
-            self.opts.cache_kb.max(64)
-        );
-        if let Err(e) = new_conn.execute_batch(&settings).await {
-            tracing::warn!(tenant_id, error = %e, "failed to apply connection settings");
-        }
-
-        *state = TenantState::Ready(new_conn.clone());
-        Ok(new_conn)
     }
 
-    // Rolls back a failed batch. If the rollback fails too, the connection
-    // may still be inside the transaction, so the tenant's state is reset:
-    // the next request opens a fresh connection (see `end_tx`).
-    #[allow(clippy::too_many_arguments)]
-    async fn abort_batch(
+    // Runs `f` on the tenant's connection, on a blocking thread, under the
+    // tenant's lock. If `f` leaves a transaction open (a failed statement
+    // mid-batch, a script that BEGINs and stops), it is rolled back, and a
+    // connection that cannot be rolled back is closed: whatever happens in
+    // `f`, the next request finds the connection in autocommit. A request
+    // whose caller gives up still runs to the end, under the lock.
+    async fn run<R: Send + 'static>(
         &self,
-        tx: Transaction,
-        state: &mut TenantState,
-        entry: &Arc<TenantEntry>,
         tenant_id: &str,
-        failed_index: usize,
-        total: usize,
-        stmt_err: String,
-    ) -> Result<BatchResult, String> {
-        match end_tx(tx, self.rollback_sql, self.rollback_sql).await {
-            Ok(()) | Err((_, TxEnd::Clean)) => {
-                entry.touch();
-                Err(format!("{stmt_err} (statement {} of {total})", failed_index + 1))
+        f: impl FnOnce(&mut Connection) -> Result<R, String> + Send + 'static,
+    ) -> Result<R, String> {
+        let entry = self.tenant_entry(tenant_id);
+        let guard = entry.state.clone().lock_owned().await;
+        let opener = self.opener(tenant_id);
+        let rollback_sql = self.rollback_sql;
+        let id = tenant_id.to_string();
+        let result = blocking(&self.slots, move || {
+            let mut guard = guard;
+            let conn = opener.ready(&id, &mut guard)?;
+            let out = std::panic::catch_unwind(AssertUnwindSafe(|| f(&mut *conn)));
+            let clean = conn.is_autocommit() || matches!(end_tx(conn, rollback_sql, rollback_sql), Ok(()) | Err((_, TxEnd::Clean)));
+            if !clean || out.is_err() {
+                wedged(&id, &mut guard, "the connection was left inside a transaction");
             }
-            Err((_, TxEnd::Wedged(rollback_err))) => {
-                wedged(tenant_id, state, &rollback_err);
-                Err(format!(
-                    "{stmt_err} (statement {} of {total}); Rollback Error: {rollback_err}",
-                    failed_index + 1
-                ))
-            }
+            out.unwrap_or_else(|_| Err(format!("{ERR_SQL}the SQLite call panicked")))
+        })
+        .await;
+        if result.is_ok() {
+            entry.touch();
         }
+        result
     }
 }
 
 // ---------------------------------------------------------
 // Ending a transaction
 // ---------------------------------------------------------
-// libsql's `Transaction::commit`/`rollback` consume the transaction, and when
-// the statement fails, dropping it runs libsql's own rollback with
-// `.unwrap()` (libsql 0.9.30 local/transaction.rs): a ROLLBACK that fails too
-// (disk full, an I/O error) panics. So proxydb sends COMMIT and ROLLBACK
-// itself, and lets the transaction drop only once the connection is back in
-// autocommit, where that Drop does nothing.
 pub(crate) enum TxEnd {
     // The connection is back in autocommit: nothing of the transaction is
     // left, and the connection can be used again.
     Clean,
-    // The transaction could not be rolled back. It has been leaked rather
-    // than dropped (dropping it would panic), and the connection must not be
-    // used again. Carries the last rollback error.
+    // The transaction could not be rolled back, and the connection must not
+    // be used again: the caller closes it (`wedged`). Carries the last
+    // rollback error.
     Wedged(String),
 }
 
 const ROLLBACK_ATTEMPTS: u32 = 3;
 
-// Runs `sql` (COMMIT or ROLLBACK) to end `tx`. Ok when it succeeded. When it
-// failed, the error and whether the connection is clean: SQLite may already
-// have rolled back by itself (it does for some errors at COMMIT), otherwise
-// `rollback_sql` is tried a few times.
-pub(crate) async fn end_tx(tx: Transaction, sql: &str, rollback_sql: &str) -> Result<(), (String, TxEnd)> {
-    let first = tx.execute(sql, ()).await;
-    if tx.is_autocommit() {
-        return first.map(|_| ()).map_err(|e| (e.to_string(), TxEnd::Clean));
+// Runs `sql` (COMMIT or ROLLBACK) to end the connection's transaction. Ok
+// when it succeeded. When it failed, the error and whether the connection is
+// clean: SQLite may already have rolled back by itself (it does for some
+// errors at COMMIT), otherwise `rollback_sql` is tried a few times. Runs on a
+// blocking thread, so the pauses between attempts are plain sleeps.
+pub(crate) fn end_tx(conn: &Connection, sql: &str, rollback_sql: &str) -> Result<(), (String, TxEnd)> {
+    let first = conn.execute_batch(sql);
+    if conn.is_autocommit() {
+        return first.map_err(|e| (sql_text(&e), TxEnd::Clean));
     }
     let err = match first {
-        Ok(_) => format!("the transaction is still open after {sql}"),
-        Err(e) => e.to_string(),
+        Ok(()) => format!("the transaction is still open after {sql}"),
+        Err(e) => sql_text(&e),
     };
     let mut last = String::new();
     for attempt in 0..ROLLBACK_ATTEMPTS {
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+            std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
         }
-        match tx.execute(rollback_sql, ()).await {
-            Ok(_) if tx.is_autocommit() => return Err((err, TxEnd::Clean)),
-            Ok(_) => last = "the transaction is still open after ROLLBACK".into(),
-            Err(e) => last = e.to_string(),
+        match conn.execute_batch(rollback_sql) {
+            Ok(()) if conn.is_autocommit() => return Err((err, TxEnd::Clean)),
+            Ok(()) => last = "the transaction is still open after ROLLBACK".into(),
+            Err(e) => last = sql_text(&e),
         }
     }
-    std::mem::forget(tx);
     Err((err, TxEnd::Wedged(last)))
 }
 
 // A tenant whose transaction could not be rolled back: its connection is
-// dropped from the cache entry, so the next request opens a new one. The
-// leaked transaction still holds the file's write lock until the process
-// restarts, so writes to this tenant fail with a busy error until then:
-// loud, and confined to one tenant, where the panic took down every tenant.
+// closed, which makes SQLite roll the transaction back (or recover it from
+// the WAL at the next open), and the next request opens a new one. If even
+// closing fails, the connection is leaked rather than used again.
 fn wedged(tenant_id: &str, state: &mut TenantState, rollback_err: &str) {
-    *state = TenantState::Empty;
-    metrics::counter!("proxydb_sqlite_wedged_total").increment(1);
-    tracing::error!(
-        tenant_id,
-        error = rollback_err,
-        "a transaction could not be rolled back; its connection is abandoned and writes to this tenant \
-         will fail until proxydb restarts"
-    );
-}
-
-// Runs a PRAGMA via `query` rather than `execute`: several PRAGMAs (e.g.
-// journal_mode, busy_timeout, wal_checkpoint) return their resulting value
-// as a result row even when used in "set" form, and `execute` errors with
-// "Execute returned rows" if used on them instead.
-async fn apply_pragma(conn: &Connection, tenant_id: &str, sql: &str) {
-    match conn.query(sql, ()).await {
-        Ok(mut rows) => {
-            if let Err(e) = rows.next().await {
-                tracing::warn!(tenant_id, pragma = sql, error = %e, "failed reading pragma result");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(tenant_id, pragma = sql, error = %e, "failed to apply pragma")
+    if let TenantState::Ready(conn) = std::mem::replace(state, TenantState::Empty) {
+        if let Err((conn, e)) = conn.close() {
+            tracing::error!(tenant_id, error = %e, "closing an abandoned connection failed; it is leaked");
+            std::mem::forget(conn);
         }
     }
+    metrics::counter!("proxydb_sqlite_wedged_total").increment(1);
+    tracing::error!(tenant_id, error = rollback_err, "a transaction could not be rolled back; its connection was closed");
 }
 
-// Drains a `libsql::Rows` cursor into the wire ResultSet shape.
+// Runs one statement and drains its rows into the wire ResultSet shape.
 // Stops with an error once the rows, plus `used` bytes already collected by
 // earlier statements of the same batch, pass `max_bytes` (0 = no cap),
 // counted as `ResultSet::approx_bytes` counts them (lean-runtime L1). The
 // whole reply must fit too: the listener's frame limit is derived from this
 // cap.
-async fn collect_result_set(mut rows: libsql::Rows, max_bytes: usize, used: usize) -> Result<ResultSet, String> {
-    let mut columns = Vec::new();
+//
+// An error while stepping is the statement's own failure: a constraint hit
+// by an INSERT, a trigger's RAISE, a runtime error mid-scan. It fails the
+// statement; it never ends the rows early as a success.
+fn query_rows(conn: &Connection, sql: &str, values: &[ProxyValue], max_bytes: usize, used: usize) -> Result<ResultSet, String> {
+    let mut stmt = conn.prepare_cached(sql).map_err(sql_err)?;
+    let col_count = stmt.column_count();
+    // Column names only when there is a row, as the engine always answered.
+    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+    let mut rows = stmt.query(params(values)).map_err(sql_err)?;
     let mut result_rows = Vec::new();
-    let mut is_first = true;
     let mut bytes = used;
-
-    // An error while stepping is the statement's own failure: a constraint
-    // hit by an INSERT, a trigger's RAISE, a runtime error mid-scan. libsql
-    // runs nothing until the first `next()`, so ending the loop on it (as
-    // `while let Ok(Some(row))` did) answered a failed write with an empty
-    // success, and a batch went on to commit the statements around it.
-    while let Some(row) = rows.next().await.map_err(|e| format!("{ERR_SQL}{e}"))? {
-        let col_count = row.column_count() as usize;
-
-        // Extract column names ONLY on the first row
-        if is_first {
-            columns.reserve(col_count);
-            for i in 0..col_count as i32 {
-                columns.push(row.column_name(i).unwrap_or("").to_string());
-            }
-            is_first = false;
-        }
-
-        // SPEED UPGRADE: Pre-allocate the exact capacity to prevent memory resizing!
+    while let Some(row) = rows.next().map_err(sql_err)? {
         let mut row_data = Vec::with_capacity(col_count);
-        for i in 0..col_count as i32 {
-            let v = ProxyValue::from(row.get_value(i).unwrap_or(Value::Null));
+        for i in 0..col_count {
+            let v = from_value(row.get::<_, Value>(i).unwrap_or(Value::Null));
             bytes += v.approx_bytes();
             row_data.push(v);
         }
@@ -449,202 +515,218 @@ async fn collect_result_set(mut rows: libsql::Rows, max_bytes: usize, used: usiz
             return Err(too_large(max_bytes));
         }
     }
+    let columns = if result_rows.is_empty() { Vec::new() } else { names };
+    Ok(ResultSet { columns, rows: result_rows })
+}
 
-    Ok(ResultSet {
-        columns,
-        rows: result_rows,
-    })
+fn execute_one(conn: &Connection, sql: &str, values: &[ProxyValue]) -> Result<ExecuteResult, String> {
+    let mut stmt = conn.prepare_cached(sql).map_err(sql_err)?;
+    let rows_affected = stmt.execute(params(values)).map_err(sql_err)? as u64;
+    Ok(ExecuteResult { rows_affected, last_insert_rowid: conn.last_insert_rowid() })
 }
 
 #[async_trait]
 impl Engine for SqliteEngine {
-    async fn query(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
-        let tenant_id = t.id.as_str();
-        let entry = self.tenant_entry(tenant_id);
-        let mut guard = entry.state.lock().await;
-        let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
-
-        let rows = conn
-            .query(sql, to_libsql_params(params))
-            .await
-            .map_err(|e| format!("{ERR_SQL}{e}"))?;
-
-        let result = collect_result_set(rows, self.opts.max_result_bytes, 0).await?;
-        entry.touch();
-        Ok(result)
+    async fn query(&self, t: &TenantRef, sql: &str, values: &[ProxyValue]) -> Result<ResultSet, String> {
+        let (sql, values, max) = (sql.to_string(), values.to_vec(), self.opts.max_result_bytes);
+        self.run(&t.id, move |conn| query_rows(conn, &sql, &values, max, 0)).await
     }
 
-    async fn execute(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String> {
-        let tenant_id = t.id.as_str();
-        let entry = self.tenant_entry(tenant_id);
-        let mut guard = entry.state.lock().await;
-        let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
-
-        let rows_affected = conn
-            .execute(sql, to_libsql_params(params))
-            .await
-            .map_err(|e| format!("{ERR_SQL}{e}"))?;
-        let last_insert_rowid = conn.last_insert_rowid();
-
-        entry.touch();
-        Ok(ExecuteResult {
-            rows_affected,
-            last_insert_rowid,
-        })
+    async fn execute(&self, t: &TenantRef, sql: &str, values: &[ProxyValue]) -> Result<ExecuteResult, String> {
+        let (sql, values) = (sql.to_string(), values.to_vec());
+        self.run(&t.id, move |conn| execute_one(conn, &sql, &values)).await
     }
 
     async fn batch(&self, t: &TenantRef, statements: &[(String, Vec<ProxyValue>)]) -> Result<BatchResult, String> {
-        let tenant_id = t.id.as_str();
-        let entry = self.tenant_entry(tenant_id);
-        let mut guard = entry.state.lock().await;
-        let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
-
-        // `libsql::Transaction` does NOT auto-rollback on Drop, so every exit
-        // path below must explicitly commit or rollback — an early `?` return
-        // would otherwise leave this cached, shared connection stuck inside
-        // an open BEGIN forever.
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .await
-            .map_err(|e| format!("{ERR_TX_BEGIN}{e}"))?;
-
-        let n = statements.len();
-        let mut results = Vec::with_capacity(n);
-        let mut failure: Option<(usize, String)> = None;
-        let mut used = 0usize;
-        for (i, (sql, params)) in statements.iter().enumerate() {
-            match tx.query(sql, to_libsql_params(params)).await {
-                Ok(rows) => match collect_result_set(rows, self.opts.max_result_bytes, used).await {
-                    Ok(result_set) => {
-                        used += result_set.approx_bytes();
-                        results.push(result_set);
+        let statements = statements.to_vec();
+        let (max, rollback_sql) = (self.opts.max_result_bytes, self.rollback_sql);
+        let entry = self.tenant_entry(&t.id);
+        let guard = entry.state.clone().lock_owned().await;
+        let opener = self.opener(&t.id);
+        let id = t.id.clone();
+        let result = blocking(&self.slots, move || {
+            let mut guard = guard;
+            let conn = opener.ready(&id, &mut guard)?;
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("{ERR_TX_BEGIN}{}", sql_text(&e)))?;
+            let n = statements.len();
+            let mut results = Vec::with_capacity(n);
+            let mut used = 0usize;
+            let mut failure = None;
+            for (i, (sql, values)) in statements.iter().enumerate() {
+                match query_rows(conn, sql, values, max, used) {
+                    Ok(rs) => {
+                        used += rs.approx_bytes();
+                        results.push(rs);
                     }
                     Err(e) => {
                         failure = Some((i, e));
                         break;
                     }
-                },
-                Err(e) => {
-                    failure = Some((i, format!("{ERR_SQL}{e}")));
-                    break;
                 }
             }
-        }
-
-        if let Some((i, stmt_err)) = failure {
-            return self.abort_batch(tx, &mut guard, &entry, tenant_id, i, n, stmt_err).await;
-        }
-
-        if let Err((e, end)) = end_tx(tx, "COMMIT", self.rollback_sql).await {
-            tracing::error!(error = %e, "batch commit failed after all statements succeeded");
-            if let TxEnd::Wedged(rollback_err) = end {
-                wedged(tenant_id, &mut guard, &rollback_err);
-                return Err(format!("{ERR_TX_COMMIT}{e}; Rollback Error: {rollback_err}"));
+            if let Some((i, stmt_err)) = failure {
+                return match end_tx(conn, rollback_sql, rollback_sql) {
+                    Ok(()) | Err((_, TxEnd::Clean)) => Err(format!("{stmt_err} (statement {} of {n})", i + 1)),
+                    Err((_, TxEnd::Wedged(rollback_err))) => {
+                        wedged(&id, &mut guard, &rollback_err);
+                        Err(format!("{stmt_err} (statement {} of {n}); Rollback Error: {rollback_err}", i + 1))
+                    }
+                };
             }
-            return Err(format!("{ERR_TX_COMMIT}{e}"));
+            match end_tx(conn, "COMMIT", rollback_sql) {
+                Ok(()) => Ok(BatchResult { results }),
+                Err((e, TxEnd::Clean)) => {
+                    tracing::error!(error = %e, "batch commit failed after all statements succeeded");
+                    Err(format!("{ERR_TX_COMMIT}{e}"))
+                }
+                Err((e, TxEnd::Wedged(rollback_err))) => {
+                    tracing::error!(error = %e, "batch commit failed after all statements succeeded");
+                    wedged(&id, &mut guard, &rollback_err);
+                    Err(format!("{ERR_TX_COMMIT}{e}; Rollback Error: {rollback_err}"))
+                }
+            }
+        })
+        .await;
+        if result.is_ok() {
+            entry.touch();
         }
-
-        entry.touch();
-        Ok(BatchResult { results })
+        result
     }
 
     async fn script(&self, t: &TenantRef, sql: &str) -> Result<(), String> {
-        let tenant_id = t.id.as_str();
-        let entry = self.tenant_entry(tenant_id);
-        let mut guard = entry.state.lock().await;
-        let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
-
-        conn.execute_batch(sql).await.map_err(|e| format!("{ERR_SQL}{e}"))?;
-
-        entry.touch();
-        Ok(())
+        let sql = sql.to_string();
+        // A script is usually a migration: drop the prepared statements,
+        // whose plans may name what it changed. (SQLite would re-prepare
+        // them anyway; this frees them now.)
+        self.run(&t.id, move |conn| {
+            let r = conn.execute_batch(&sql).map_err(sql_err);
+            conn.flush_prepared_statement_cache();
+            r
+        })
+        .await
     }
 
     async fn begin(&self, t: &TenantRef) -> Result<Box<dyn EngineTx>, String> {
-        let tenant_id = t.id.as_str();
-        let entry = self.tenant_entry(tenant_id);
-        // Owned guard (vs. entry.state.lock() elsewhere): this one has to
-        // outlive the current RPC call and live inside the transaction, since
-        // the transaction it protects spans however many tx_query/tx_execute
-        // calls the caller makes next.
-        let mut guard = entry.state.clone().lock_owned().await;
-        let conn = self.get_or_open_connection(tenant_id, &mut guard).await?;
-
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .await
-            .map_err(|e| format!("{ERR_TX_BEGIN}{e}"))?;
-
+        let entry = self.tenant_entry(&t.id);
+        // The guard outlives this call: it lives inside the transaction, which
+        // spans however many tx_query/tx_execute calls the caller makes next.
+        let guard = entry.state.clone().lock_owned().await;
+        let opener = self.opener(&t.id);
+        let id = t.id.clone();
+        let guard = blocking(&self.slots, move || {
+            let mut guard = guard;
+            let conn = opener.ready(&id, &mut guard)?;
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("{ERR_TX_BEGIN}{}", sql_text(&e)))?;
+            Ok(guard)
+        })
+        .await?;
         entry.touch();
         Ok(Box::new(SqliteTx {
-            tx,
+            slots: self.slots.clone(),
+            slot: Arc::new(std::sync::Mutex::new(Some(guard))),
             max_result_bytes: self.opts.max_result_bytes,
-            tenant_id: tenant_id.to_string(),
+            tenant_id: t.id.clone(),
             rollback_sql: self.rollback_sql,
-            tenant_guard: guard,
         }))
     }
 }
 
-// The tenant's connection lock is held for the whole life of the transaction:
-// it's what makes tx_query/tx_execute calls exclusive against every other
-// request on the same tenant. Field order matters — `tx` is dropped before
-// the guard that protects it.
+// An open transaction holds the tenant's lock for its whole life: that is
+// what makes tx_query/tx_execute exclusive against every other request on
+// the tenant. The guard sits in `slot`, which each call locks on its
+// blocking thread, so a call whose caller gives up still finishes with the
+// guard back in place. Commit and rollback take it out.
 struct SqliteTx {
-    tx: Transaction,
+    slots: Arc<Semaphore>,
+    slot: Arc<std::sync::Mutex<Option<OwnedMutexGuard<TenantState>>>>,
     max_result_bytes: usize,
     tenant_id: String,
     rollback_sql: &'static str,
-    tenant_guard: OwnedMutexGuard<TenantState>,
+}
+
+type Slot = Arc<std::sync::Mutex<Option<OwnedMutexGuard<TenantState>>>>;
+
+fn take_guard(slot: &Slot) -> Option<OwnedMutexGuard<TenantState>> {
+    slot.lock().unwrap_or_else(|p| p.into_inner()).take()
 }
 
 impl SqliteTx {
-    // Ends the transaction with `sql`. When it could not be rolled back, the
-    // tenant's connection is abandoned under the lock this transaction holds,
-    // before that lock is released.
-    async fn end(self, sql: &str, prefix: &str) -> Result<(), String> {
-        let SqliteTx { tx, tenant_id, rollback_sql, mut tenant_guard, .. } = self;
-        match end_tx(tx, sql, rollback_sql).await {
-            Ok(()) => Ok(()),
-            Err((e, TxEnd::Clean)) => Err(format!("{prefix}{e}")),
-            Err((e, TxEnd::Wedged(rollback_err))) => {
-                wedged(&tenant_id, &mut tenant_guard, &rollback_err);
-                Err(format!("{prefix}{e}; Rollback Error: {rollback_err}"))
+    async fn call<R: Send + 'static>(&self, f: impl FnOnce(&Connection) -> Result<R, String> + Send + 'static) -> Result<R, String> {
+        let slot = self.slot.clone();
+        blocking(&self.slots, move || {
+            let mut held = slot.lock().unwrap_or_else(|p| p.into_inner());
+            match held.as_deref_mut() {
+                Some(TenantState::Ready(conn)) => f(conn),
+                _ => Err(format!("{ERR_SQL}the transaction is over")),
             }
+        })
+        .await
+    }
+
+    // Ends the transaction with `sql` and releases the tenant. When it could
+    // not be rolled back, the connection is closed before the lock goes.
+    async fn end(&self, sql: &'static str, prefix: &'static str) -> Result<(), String> {
+        let (slot, rollback_sql, id) = (self.slot.clone(), self.rollback_sql, self.tenant_id.clone());
+        blocking(&self.slots, move || {
+            let Some(mut guard) = take_guard(&slot) else {
+                return Err(format!("{prefix}the transaction is over"));
+            };
+            let TenantState::Ready(conn) = &mut *guard else {
+                return Err(format!("{prefix}the transaction is over"));
+            };
+            match end_tx(conn, sql, rollback_sql) {
+                Ok(()) => Ok(()),
+                Err((e, TxEnd::Clean)) => Err(format!("{prefix}{e}")),
+                Err((e, TxEnd::Wedged(rollback_err))) => {
+                    wedged(&id, &mut guard, &rollback_err);
+                    Err(format!("{prefix}{e}; Rollback Error: {rollback_err}"))
+                }
+            }
+        })
+        .await
+    }
+}
+
+// A transaction dropped without commit or rollback (its session went away)
+// is rolled back before its lock is released, on a blocking thread.
+impl Drop for SqliteTx {
+    fn drop(&mut self) {
+        let Some(mut guard) = take_guard(&self.slot) else { return };
+        let (rollback_sql, id) = (self.rollback_sql, std::mem::take(&mut self.tenant_id));
+        let mut undo = move || {
+            if let TenantState::Ready(conn) = &mut *guard {
+                if !conn.is_autocommit() {
+                    if let Err((_, TxEnd::Wedged(e))) = end_tx(conn, rollback_sql, rollback_sql) {
+                        wedged(&id, &mut guard, &e);
+                    }
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(undo)),
+            Err(_) => undo(),
         }
     }
 }
 
 #[async_trait]
 impl EngineTx for SqliteTx {
-    async fn query(&self, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
-        let rows = self
-            .tx
-            .query(sql, to_libsql_params(params))
-            .await
-            .map_err(|e| format!("{ERR_SQL}{e}"))?;
-        collect_result_set(rows, self.max_result_bytes, 0).await
+    async fn query(&self, sql: &str, values: &[ProxyValue]) -> Result<ResultSet, String> {
+        let (sql, values, max) = (sql.to_string(), values.to_vec(), self.max_result_bytes);
+        self.call(move |conn| query_rows(conn, &sql, &values, max, 0)).await
     }
 
-    async fn execute(&self, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String> {
-        let rows_affected = self
-            .tx
-            .execute(sql, to_libsql_params(params))
-            .await
-            .map_err(|e| format!("{ERR_SQL}{e}"))?;
-        Ok(ExecuteResult {
-            rows_affected,
-            last_insert_rowid: self.tx.last_insert_rowid(),
-        })
+    async fn execute(&self, sql: &str, values: &[ProxyValue]) -> Result<ExecuteResult, String> {
+        let (sql, values) = (sql.to_string(), values.to_vec());
+        self.call(move |conn| execute_one(conn, &sql, &values)).await
     }
 
     async fn commit(self: Box<Self>) -> Result<(), String> {
-        (*self).end("COMMIT", ERR_TX_COMMIT).await
+        self.end("COMMIT", ERR_TX_COMMIT).await
     }
 
     async fn rollback(self: Box<Self>) -> Result<(), String> {
-        let sql = self.rollback_sql;
-        (*self).end(sql, ERR_TX_ROLLBACK).await
+        self.end(self.rollback_sql, ERR_TX_ROLLBACK).await
     }
 }
 
@@ -744,6 +826,99 @@ mod tests {
         tx.execute("INSERT INTO t (name) VALUES ('fine too')", &[]).await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(count(&engine, &t).await, 2);
+    }
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::*;
+    use crate::registry::Registry;
+    use std::time::Instant;
+
+    // One async worker, as `#[tokio::test]` gives: with SQLite on that worker
+    // (before L3), the point read below waited for the whole slow query.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_query_on_one_tenant_does_not_hold_up_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Arc::new(SqliteEngine::new(dir.path().to_path_buf()));
+        let (a, b) = (Registry::sqlite_ref("a"), Registry::sqlite_ref("b"));
+        e.query(&b, "SELECT 1", &[]).await.unwrap();
+        let slow = {
+            let e = e.clone();
+            tokio::spawn(async move {
+                let start = Instant::now();
+                e.query(&a, "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 3000000) SELECT sum(i) FROM r", &[])
+                    .await
+                    .unwrap();
+                start.elapsed()
+            })
+        };
+        // Timed from before the pause: on one thread a blocking slow query
+        // would run during it, and the read would wait for it there.
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        e.query(&b, "SELECT 1", &[]).await.unwrap();
+        let point = start.elapsed();
+        let slow = slow.await.unwrap();
+        assert!(slow > Duration::from_millis(200), "the slow query is slow: {slow:?}");
+        assert!(point * 4 < slow, "the point read took {point:?}, the slow query {slow:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_transaction_is_rolled_back_and_frees_the_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = SqliteEngine::new(dir.path().to_path_buf());
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER)").await.unwrap();
+        let tx = e.begin(&t).await.unwrap();
+        tx.execute("INSERT INTO n VALUES (1)", &[]).await.unwrap();
+        drop(tx);
+        let rs = e.query(&t, "SELECT count(*) FROM n", &[]).await.unwrap();
+        assert_eq!(rs.rows[0][0], ProxyValue::Integer(0));
+        e.execute(&t, "INSERT INTO n VALUES (2)", &[]).await.expect("the tenant writes again");
+    }
+
+    #[tokio::test]
+    async fn a_script_that_leaves_a_transaction_open_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = SqliteEngine::new(dir.path().to_path_buf());
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER)").await.unwrap();
+        e.script(&t, "BEGIN; INSERT INTO n VALUES (1);").await.unwrap();
+        let rs = e.query(&t, "SELECT count(*) FROM n", &[]).await.unwrap();
+        assert_eq!(rs.rows[0][0], ProxyValue::Integer(0), "the unfinished transaction did not stay open");
+        let tx = e.begin(&t).await.expect("BEGIN works: the connection is in autocommit");
+        tx.rollback().await.unwrap();
+    }
+
+    // A statement prepared (and cached) before a migration answers with the
+    // new shape after it.
+    #[tokio::test]
+    async fn a_cached_statement_sees_a_schema_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = SqliteEngine::new(dir.path().to_path_buf());
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER); INSERT INTO n VALUES (1);").await.unwrap();
+        assert_eq!(e.query(&t, "SELECT * FROM n", &[]).await.unwrap().columns, vec!["v"]);
+        e.script(&t, "ALTER TABLE n ADD COLUMN w TEXT DEFAULT 'x'").await.unwrap();
+        let rs = e.query(&t, "SELECT * FROM n", &[]).await.unwrap();
+        assert_eq!(rs.columns, vec!["v", "w"]);
+        assert_eq!(rs.rows[0][1], ProxyValue::Text("x".into()));
+    }
+
+    // The wording callers have always seen (works-core matches inside it).
+    #[tokio::test]
+    async fn errors_keep_the_old_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = SqliteEngine::new(dir.path().to_path_buf());
+        let t = Registry::sqlite_ref("t");
+        e.script(&t, "CREATE TABLE n (v INTEGER UNIQUE); INSERT INTO n VALUES (1);").await.unwrap();
+        let err = e.execute(&t, "INSERT INTO n VALUES (1)", &[]).await.unwrap_err();
+        assert_eq!(err, format!("{ERR_SQL}SQLite failure: `UNIQUE constraint failed: n.v`"));
+        let err = e.execute(&t, "SELECT 1", &[]).await.unwrap_err();
+        assert_eq!(err, format!("{ERR_SQL}Execute returned rows"));
+        let rs = e.query(&t, "SELECT v FROM n WHERE v > 5", &[]).await.unwrap();
+        assert!(rs.columns.is_empty() && rs.rows.is_empty(), "no rows, no column names, as before");
     }
 }
 
