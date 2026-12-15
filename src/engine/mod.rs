@@ -16,6 +16,16 @@ pub(crate) mod postgres;
 pub(crate) mod sqlite;
 pub(crate) mod translate;
 
+/// The refusal for a result over `PROXYDB_MAX_RESULT_MB` (D3: an existing
+/// prefix and a plain sentence, so works-core needs no new classification).
+pub(crate) fn too_large(max_bytes: usize) -> String {
+    format!(
+        "{}result exceeds the {} MiB limit; page it with LIMIT/OFFSET",
+        crate::ERR_SQL,
+        (max_bytes >> 20).max(1)
+    )
+}
+
 #[async_trait]
 pub(crate) trait Engine: Send + Sync {
     async fn query(&self, t: &TenantRef, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String>;

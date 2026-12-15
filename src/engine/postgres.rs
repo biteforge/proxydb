@@ -182,6 +182,7 @@ pub(crate) struct PostgresEngine {
     // How long a request waits for its tenant permit and a pooled
     // connection together (ms), before it is refused (lean-runtime phase R).
     checkout_timeout_ms: AtomicU64,
+    max_result_bytes: std::sync::atomic::AtomicUsize,
 }
 
 /// The default wait for a pooled connection: under the 10 s a tarpc caller
@@ -225,11 +226,37 @@ impl PostgresEngine {
             read_timeout: Duration::from_millis(settings.replica_read_timeout_ms.max(1)),
             fences,
             checkout_timeout_ms: AtomicU64::new(DEFAULT_CHECKOUT_TIMEOUT.as_millis() as u64),
+            max_result_bytes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    // Closes pooled connections idle longer than `idle`, on the primary and
+    // every replica, and forgets per-tenant permits nobody holds and fences
+    // past their horizon (lean-runtime L1). Returns how many connections
+    // closed. Only idle connections are in the pool's slots, so one in use is
+    // never touched.
+    pub(crate) fn reap_idle(&self, idle: Duration) -> usize {
+        let mut closed = self.pool.retain(|_, m| m.last_used() < idle).removed.len();
+        for r in &self.replicas {
+            closed += r.pool.retain(|_, m| m.last_used() < idle).removed.len();
+        }
+        let full = self.tenant_concurrency;
+        self.tenant_permits.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() < full);
+        let horizon = self.fences.horizon;
+        self.fences.map.retain(|_, (_, at)| at.elapsed() < horizon);
+        closed
+    }
+
+    pub(crate) fn set_max_result_bytes(&self, max: usize) {
+        self.max_result_bytes.store(max, Ordering::Relaxed);
+    }
+
+    fn max_result_bytes(&self) -> usize {
+        self.max_result_bytes.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_checkout_timeout(&self, timeout: Duration) {
@@ -699,14 +726,6 @@ fn cell(row: &Row, i: usize) -> Result<ProxyValue, String> {
     })
 }
 
-fn result_set(stmt: &Statement, rows: &[Row]) -> Result<ResultSet, String> {
-    let columns = stmt.columns().iter().map(|c| c.name().to_string()).collect();
-    let rows = rows
-        .iter()
-        .map(|r| (0..r.len()).map(|i| cell(r, i)).collect::<Result<Vec<_>, _>>())
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ResultSet { columns, rows })
-}
 
 // SQL Postgres could not infer a parameter type for (42P18). Such a failed
 // Parse aborts the transaction it ran in, so the statement is remembered here
@@ -746,19 +765,69 @@ where
     }
 }
 
-pub(crate) async fn run_query(client: &Object, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
+// Why streaming a result stopped.
+enum StreamError {
+    Pg(tokio_postgres::Error),
+    Other(String),
+}
+
+// Streams the rows in, converting each as it arrives and stopping once they
+// pass `max_bytes` (0 = no cap; lean-runtime L1). `client.query` would buffer
+// every row before the first could be counted. Stopping early drops the
+// stream; tokio-postgres discards the rest of the reply, and the caller's
+// error ends the transaction.
+async fn stream_result(
+    client: &Object,
+    stmt: &Statement,
+    refs: &[&(dyn ToSql + Sync)],
+    max_bytes: usize,
+    used: usize,
+) -> Result<ResultSet, StreamError> {
+    use futures::TryStreamExt as _;
+    let columns = stmt.columns().iter().map(|c| c.name().to_string()).collect();
+    let stream = client.query_raw(stmt, refs.iter().copied()).await.map_err(StreamError::Pg)?;
+    futures::pin_mut!(stream);
+    let mut rows = Vec::new();
+    let mut bytes = used;
+    while let Some(row) = stream.try_next().await.map_err(StreamError::Pg)? {
+        let cells = (0..row.len()).map(|i| cell(&row, i)).collect::<Result<Vec<_>, _>>().map_err(StreamError::Other)?;
+        bytes += cells.iter().map(ProxyValue::approx_bytes).sum::<usize>();
+        rows.push(cells);
+        if max_bytes > 0 && bytes > max_bytes {
+            return Err(StreamError::Other(super::too_large(max_bytes)));
+        }
+    }
+    Ok(ResultSet { columns, rows })
+}
+
+pub(crate) async fn run_query(client: &Object, sql: &str, params: &[ProxyValue], max_bytes: usize) -> Result<ResultSet, String> {
+    run_query_counted(client, sql, params, max_bytes, 0).await
+}
+
+// `used`: bytes earlier statements of the same batch already returned.
+async fn run_query_counted(
+    client: &Object,
+    sql: &str,
+    params: &[ProxyValue],
+    max_bytes: usize,
+    used: usize,
+) -> Result<ResultSet, String> {
     let stmt = prepare(client, sql, params).await?;
     let bound = bind(&stmt, params)?;
     let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b as &(dyn ToSql + Sync)).collect();
-    match client.query(&stmt, &refs).await {
-        Ok(rows) => result_set(&stmt, &rows),
-        Err(e) if sqlstate(&e) == Some("0A000") => {
+    match stream_result(client, &stmt, &refs, max_bytes, used).await {
+        Ok(rs) => Ok(rs),
+        Err(StreamError::Pg(e)) if sqlstate(&e) == Some("0A000") => {
             client.statement_cache.remove(sql, &[]);
             let stmt = prepare(client, sql, params).await?;
-            let rows = client.query(&stmt, &refs).await.map_err(|e| pg_err(ERR_SQL, e))?;
-            result_set(&stmt, &rows)
+            match stream_result(client, &stmt, &refs, max_bytes, used).await {
+                Ok(rs) => Ok(rs),
+                Err(StreamError::Pg(e)) => Err(pg_err(ERR_SQL, e)),
+                Err(StreamError::Other(e)) => Err(e),
+            }
         }
-        Err(e) => Err(pg_err(ERR_SQL, e)),
+        Err(StreamError::Pg(e)) => Err(pg_err(ERR_SQL, e)),
+        Err(StreamError::Other(e)) => Err(e),
     }
 }
 
@@ -809,7 +878,7 @@ impl PostgresEngine {
         };
         let mut lease = Lease { client: Some(client), _permit: None, open: false };
         let c = lease.opening();
-        let attempt = tokio::time::timeout(self.read_timeout, pipelined(c, &read_prelude(t), run_query(c, sql, params))).await;
+        let attempt = tokio::time::timeout(self.read_timeout, pipelined(c, &read_prelude(t), run_query(c, sql, params, self.max_result_bytes()))).await;
         let Ok(result) = attempt else {
             // Dropping the lease rolls the abandoned read back.
             drop(lease);
@@ -847,7 +916,7 @@ impl PostgresEngine {
         if reads_only(&sql) && !refused {
             let mut lease = self.checkout(t).await?;
             let client = lease.opening();
-            match pipelined(client, &read_only_prelude(t), run_query(client, &sql, params)).await {
+            match pipelined(client, &read_only_prelude(t), run_query(client, &sql, params, self.max_result_bytes())).await {
                 // A read's result is in hand: finish without waiting.
                 Ok(rs) => {
                     lease.end_in_background("COMMIT");
@@ -864,7 +933,7 @@ impl PostgresEngine {
         // fence the tenant.
         let mut lease = self.checkout(t).await?;
         let client = lease.opening();
-        let result = pipelined(client, &read_prelude(t), run_query(client, &sql, params)).await;
+        let result = pipelined(client, &read_prelude(t), run_query(client, &sql, params, self.max_result_bytes())).await;
         match &result {
             Ok(_) => lease.commit(self.fences(), &t.id).await?,
             Err(_) => lease.end_in_background("ROLLBACK"),
@@ -893,9 +962,13 @@ impl PostgresEngine {
         lease.opening().batch_execute(&write_prelude(t)).await.map_err(|e| pg_err(ERR_TX_BEGIN, e))?;
         let n = statements.len();
         let mut results = Vec::with_capacity(n);
+        let mut used = 0usize;
         for (i, (sql, params)) in statements.iter().enumerate() {
-            match run_query(lease.client(), &self.sql(sql), params).await {
-                Ok(rs) => results.push(rs),
+            match run_query_counted(lease.client(), &self.sql(sql), params, self.max_result_bytes(), used).await {
+                Ok(rs) => {
+                    used += rs.approx_bytes();
+                    results.push(rs);
+                }
                 Err(e) => {
                     let _ = lease.end("ROLLBACK", ERR_TX_ROLLBACK).await;
                     if e == RETRY_TYPED {
@@ -953,6 +1026,7 @@ impl Engine for PostgresEngine {
             translate: self.translate,
             fences: self.fenced().then(|| self.fences.clone()),
             tenant: t.id.clone(),
+            max_result_bytes: self.max_result_bytes(),
         }))
     }
 }
@@ -964,6 +1038,7 @@ pub(crate) struct PgTx {
     translate: bool,
     fences: Option<Arc<Fences>>,
     tenant: String,
+    max_result_bytes: usize,
 }
 
 impl PgTx {
@@ -992,7 +1067,7 @@ impl EngineTx for PgTx {
     async fn query(&self, sql: &str, params: &[ProxyValue]) -> Result<ResultSet, String> {
         let client = self.lease.client();
         let sql = self.sql(sql);
-        with_typed_retry(|| async { Self::settle(client, run_query(client, &sql, params).await).await }).await
+        with_typed_retry(|| async { Self::settle(client, run_query(client, &sql, params, self.max_result_bytes).await).await }).await
     }
 
     async fn execute(&self, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String> {

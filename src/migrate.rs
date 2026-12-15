@@ -308,7 +308,7 @@ impl ProxyServer {
             for chunk in page.rows.chunks(IN_FLIGHT) {
                 // Pipelined on the one connection: tokio-postgres sends them
                 // back to back.
-                let inserts = chunk.iter().map(|row| run_query(client, &insert, row));
+                let inserts = chunk.iter().map(|row| run_query(client, &insert, row, 0));
                 for r in futures::future::join_all(inserts).await {
                     r.map_err(|e| format!("{table}: {e}"))?;
                 }
@@ -329,7 +329,7 @@ impl ProxyServer {
         }
 
         // Read it back and compare: same rows, same values, any order.
-        let back = run_query(client, &format!("SELECT {} FROM \"{table}\"", names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")), &[])
+        let back = run_query(client, &format!("SELECT {} FROM \"{table}\"", names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")), &[], 0)
             .await?;
         let pg_sum = back.rows.iter().fold(0u64, |s, r| s.wrapping_add(row_hash(r, &types)));
         let mismatch = if back.rows.len() as u64 != copied {

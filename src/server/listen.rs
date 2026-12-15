@@ -43,11 +43,18 @@ pub struct ListenOptions {
     /// Channels served at once. Past it, new connections wait in the
     /// kernel's accept queue.
     pub max_channels: usize,
+    /// The largest frame, or `None` for no limit. tarpc's framing applies
+    /// one limit to both directions, so this must hold the largest request
+    /// (`PROXYDB_MAX_FRAME_MB`; the largest works-core migration script is
+    /// 24 KB) *and* the largest reply. [`frame_limit`] derives it from the
+    /// result cap. A bigger frame is a protocol error that ends its
+    /// connection.
+    pub max_frame_bytes: Option<usize>,
 }
 
 impl Default for ListenOptions {
     fn default() -> Self {
-        ListenOptions { handshake_timeout: Duration::from_secs(10), max_handshakes: 64, max_channels: 500 }
+        ListenOptions { handshake_timeout: Duration::from_secs(10), max_handshakes: 64, max_channels: 500, max_frame_bytes: None }
     }
 }
 
@@ -65,7 +72,7 @@ pub async fn serve_tls(
     shutdown: impl Future<Output = ()>,
 ) {
     let mut codec_builder = LengthDelimitedCodec::builder();
-    codec_builder.max_frame_length(usize::MAX);
+    codec_builder.max_frame_length(options.max_frame_bytes.map_or(usize::MAX, |m| m.max(1 << 20)));
     let handshake_timeout = options.handshake_timeout;
 
     futures::stream::unfold(listener, |listener| async move { Some((listener.accept().await, listener)) })
@@ -120,6 +127,15 @@ pub async fn serve_tls(
             serve_connection(channel, server.for_caller(caller))
         })
         .await;
+}
+
+/// The frame limit for a request cap and a result cap (0 = none). With no
+/// result cap, a reply has no bound, so neither can the frame. With one, a
+/// reply is at most the cap (it counts every statement of a batch, and
+/// `approx_bytes` over-counts what bincode writes), and twice the cap plus
+/// 1 MiB leaves room for the envelope.
+pub fn frame_limit(max_request_bytes: usize, max_result_bytes: usize) -> Option<usize> {
+    (max_result_bytes > 0).then(|| max_request_bytes.max(2 * max_result_bytes + (1 << 20)))
 }
 
 /// A TLS acceptor that requires a client certificate signed by `client_ca_path`.

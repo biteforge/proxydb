@@ -16,7 +16,9 @@ use libsql::{Builder, Connection, Transaction, TransactionBehavior, Value};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{Engine, EngineTx};
+use super::too_large;
 use crate::registry::TenantRef;
+use crate::server::tuning::SqliteOptions;
 use crate::util::now_millis;
 use crate::{
     BatchResult, ExecuteResult, ProxyValue, ResultSet, ERR_DB_BUILD, ERR_DB_CONNECT, ERR_SQL, ERR_TX_BEGIN,
@@ -93,6 +95,7 @@ pub(crate) struct SqliteEngine {
     // What ends a transaction that must be undone. Always ROLLBACK, except
     // in the unit tests that make it fail on purpose (see `end_tx`).
     rollback_sql: &'static str,
+    opts: SqliteOptions,
 }
 
 impl SqliteEngine {
@@ -102,7 +105,12 @@ impl SqliteEngine {
             data_dir,
             connection_cache: Arc::new(DashMap::new()),
             rollback_sql: "ROLLBACK",
+            opts: SqliteOptions::default(),
         }
+    }
+
+    pub(crate) fn set_options(&mut self, opts: SqliteOptions) {
+        self.opts = opts;
     }
 
     pub(crate) fn cached_tenant_count(&self) -> usize {
@@ -200,10 +208,54 @@ impl SqliteEngine {
     }
 
     fn tenant_entry(&self, tenant_id: &str) -> Arc<TenantEntry> {
-        self.connection_cache
+        if let Some(e) = self.connection_cache.get(tenant_id) {
+            return e.clone();
+        }
+        let entry = self
+            .connection_cache
             .entry(tenant_id.to_string())
             .or_insert_with(|| Arc::new(TenantEntry::new()))
-            .clone()
+            .clone();
+        self.enforce_max_open(tenant_id);
+        entry
+    }
+
+    // Keeps at most `max_open` tenants cached by closing the least recently
+    // used ones that are idle (lean-runtime L1). A tenant is idle when nobody
+    // holds its entry (no request in progress) and its lock is free (no
+    // transaction open). The check runs inside `remove_if`, under the map
+    // shard's lock, which `tenant_entry` also needs to hand the entry out,
+    // so a tenant can't be picked up between the check and the removal. If
+    // every tenant is busy the cap is exceeded rather than anyone waiting.
+    fn enforce_max_open(&self, just_opened: &str) {
+        let max = self.opts.max_open;
+        if max == 0 || self.connection_cache.len() <= max {
+            return;
+        }
+        let mut idle: Vec<(u64, String)> = self
+            .connection_cache
+            .iter()
+            .filter(|e| e.key() != just_opened)
+            .map(|e| (e.value().last_accessed.load(Ordering::Relaxed), e.key().clone()))
+            .collect();
+        idle.sort_unstable();
+        let mut evicted = 0u64;
+        for (_, key) in idle {
+            if self.connection_cache.len() <= max {
+                break;
+            }
+            let removed = self
+                .connection_cache
+                .remove_if(&key, |_, e| Arc::strong_count(e) == 1 && e.state.try_lock().is_ok())
+                .is_some();
+            evicted += u64::from(removed);
+        }
+        if evicted > 0 {
+            metrics::counter!("proxydb_connections_evicted_total", "reason" => "max_open").increment(evicted);
+        }
+        if self.connection_cache.len() > max {
+            metrics::counter!("proxydb_max_open_exceeded_total").increment(1);
+        }
     }
 
     // Returns the tenant's cached connection, opening + PRAGMA-tuning a new
@@ -220,23 +272,25 @@ impl SqliteEngine {
 
         let new_conn = db.connect().map_err(|e| format!("{ERR_DB_CONNECT}{e}"))?;
 
-        // ✨ PURE SPEED OPTIMIZATIONS ✨
-        // 1. WAL: Readers don't block writers, writers don't block readers.
-        apply_pragma(&new_conn, tenant_id, "PRAGMA journal_mode = WAL;").await;
-        // 2. NORMAL: Faster disk syncing. Safe to use with WAL.
-        apply_pragma(&new_conn, tenant_id, "PRAGMA synchronous = NORMAL;").await;
-        // 3. MEMORY: Keep temp tables and indices in RAM, never write to disk.
-        apply_pragma(&new_conn, tenant_id, "PRAGMA temp_store = MEMORY;").await;
-        // 4. CACHE: Reserve ~20MB of RAM per active tenant database.
-        apply_pragma(&new_conn, tenant_id, "PRAGMA cache_size = -20000;").await;
-        // 5. BUSY TIMEOUT: Allow 5000ms queueing for massive bursts instead of crashing.
-        apply_pragma(&new_conn, tenant_id, "PRAGMA busy_timeout = 5000;").await;
-        // 6. FOREIGN KEYS: off by default in SQLite, and per-connection —
-        //    setting it once at open is the only place it can be set, since
-        //    every caller shares this cached connection. Without it a
-        //    declared FOREIGN KEY is inert and orphaned rows are accepted
-        //    silently. (T0.1; works-core and works-desktop already do this.)
-        apply_pragma(&new_conn, tenant_id, "PRAGMA foreign_keys = ON;").await;
+        // One round trip for every setting (lean-runtime L1):
+        // - WAL: readers don't block the writer, nor it them.
+        // - synchronous NORMAL: safe with WAL, far fewer fsyncs.
+        // - temp_store: sorts and temporary indexes in RAM, or in files on the
+        //   `small` profile, where a big sort must not eat the budget.
+        // - cache_size: this connection's page cache (PROXYDB_SQLITE_CACHE_KB).
+        // - busy_timeout: queue for 5 s on a busy file instead of failing.
+        // - foreign_keys: off by default in SQLite and per connection, so this
+        //   is the only place it can be set. Without it a declared FOREIGN KEY
+        //   is inert. (T0.1; works-core and works-desktop do the same.)
+        let settings = format!(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = {}; \
+             PRAGMA cache_size = -{}; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
+            if self.opts.temp_store_file { "FILE" } else { "MEMORY" },
+            self.opts.cache_kb.max(64)
+        );
+        if let Err(e) = new_conn.execute_batch(&settings).await {
+            tracing::warn!(tenant_id, error = %e, "failed to apply connection settings");
+        }
 
         *state = TenantState::Ready(new_conn.clone());
         Ok(new_conn)
@@ -355,10 +409,16 @@ async fn apply_pragma(conn: &Connection, tenant_id: &str, sql: &str) {
 }
 
 // Drains a `libsql::Rows` cursor into the wire ResultSet shape.
-async fn collect_result_set(mut rows: libsql::Rows) -> Result<ResultSet, String> {
+// Stops with an error once the rows, plus `used` bytes already collected by
+// earlier statements of the same batch, pass `max_bytes` (0 = no cap),
+// counted as `ResultSet::approx_bytes` counts them (lean-runtime L1). The
+// whole reply must fit too: the listener's frame limit is derived from this
+// cap.
+async fn collect_result_set(mut rows: libsql::Rows, max_bytes: usize, used: usize) -> Result<ResultSet, String> {
     let mut columns = Vec::new();
     let mut result_rows = Vec::new();
     let mut is_first = true;
+    let mut bytes = used;
 
     // An error while stepping is the statement's own failure: a constraint
     // hit by an INSERT, a trigger's RAISE, a runtime error mid-scan. libsql
@@ -380,9 +440,14 @@ async fn collect_result_set(mut rows: libsql::Rows) -> Result<ResultSet, String>
         // SPEED UPGRADE: Pre-allocate the exact capacity to prevent memory resizing!
         let mut row_data = Vec::with_capacity(col_count);
         for i in 0..col_count as i32 {
-            row_data.push(ProxyValue::from(row.get_value(i).unwrap_or(Value::Null)));
+            let v = ProxyValue::from(row.get_value(i).unwrap_or(Value::Null));
+            bytes += v.approx_bytes();
+            row_data.push(v);
         }
         result_rows.push(row_data);
+        if max_bytes > 0 && bytes > max_bytes {
+            return Err(too_large(max_bytes));
+        }
     }
 
     Ok(ResultSet {
@@ -404,7 +469,7 @@ impl Engine for SqliteEngine {
             .await
             .map_err(|e| format!("{ERR_SQL}{e}"))?;
 
-        let result = collect_result_set(rows).await?;
+        let result = collect_result_set(rows, self.opts.max_result_bytes, 0).await?;
         entry.touch();
         Ok(result)
     }
@@ -446,10 +511,14 @@ impl Engine for SqliteEngine {
         let n = statements.len();
         let mut results = Vec::with_capacity(n);
         let mut failure: Option<(usize, String)> = None;
+        let mut used = 0usize;
         for (i, (sql, params)) in statements.iter().enumerate() {
             match tx.query(sql, to_libsql_params(params)).await {
-                Ok(rows) => match collect_result_set(rows).await {
-                    Ok(result_set) => results.push(result_set),
+                Ok(rows) => match collect_result_set(rows, self.opts.max_result_bytes, used).await {
+                    Ok(result_set) => {
+                        used += result_set.approx_bytes();
+                        results.push(result_set);
+                    }
                     Err(e) => {
                         failure = Some((i, e));
                         break;
@@ -509,6 +578,7 @@ impl Engine for SqliteEngine {
         entry.touch();
         Ok(Box::new(SqliteTx {
             tx,
+            max_result_bytes: self.opts.max_result_bytes,
             tenant_id: tenant_id.to_string(),
             rollback_sql: self.rollback_sql,
             tenant_guard: guard,
@@ -522,6 +592,7 @@ impl Engine for SqliteEngine {
 // the guard that protects it.
 struct SqliteTx {
     tx: Transaction,
+    max_result_bytes: usize,
     tenant_id: String,
     rollback_sql: &'static str,
     tenant_guard: OwnedMutexGuard<TenantState>,
@@ -532,7 +603,7 @@ impl SqliteTx {
     // tenant's connection is abandoned under the lock this transaction holds,
     // before that lock is released.
     async fn end(self, sql: &str, prefix: &str) -> Result<(), String> {
-        let SqliteTx { tx, tenant_id, rollback_sql, mut tenant_guard } = self;
+        let SqliteTx { tx, tenant_id, rollback_sql, mut tenant_guard, .. } = self;
         match end_tx(tx, sql, rollback_sql).await {
             Ok(()) => Ok(()),
             Err((e, TxEnd::Clean)) => Err(format!("{prefix}{e}")),
@@ -552,7 +623,7 @@ impl EngineTx for SqliteTx {
             .query(sql, to_libsql_params(params))
             .await
             .map_err(|e| format!("{ERR_SQL}{e}"))?;
-        collect_result_set(rows).await
+        collect_result_set(rows, self.max_result_bytes, 0).await
     }
 
     async fn execute(&self, sql: &str, params: &[ProxyValue]) -> Result<ExecuteResult, String> {
@@ -673,5 +744,72 @@ mod tests {
         tx.execute("INSERT INTO t (name) VALUES ('fine too')", &[]).await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(count(&engine, &t).await, 2);
+    }
+}
+
+#[cfg(test)]
+mod max_open_tests {
+    use super::*;
+    use crate::registry::Registry;
+
+    fn engine(dir: &Path, max_open: usize) -> SqliteEngine {
+        let mut e = SqliteEngine::new(dir.to_path_buf());
+        e.set_options(SqliteOptions { max_open, ..SqliteOptions::default() });
+        e
+    }
+
+    async fn touch(e: &SqliteEngine, t: &str) {
+        e.query(&Registry::sqlite_ref(t), "SELECT 1", &[]).await.unwrap();
+        // last_accessed has millisecond resolution.
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+
+    #[tokio::test]
+    async fn the_least_recently_used_idle_tenants_are_closed_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 3);
+        for t in ["a", "b", "c"] {
+            touch(&e, t).await;
+        }
+        touch(&e, "a").await; // b is now the oldest
+        touch(&e, "d").await;
+        assert_eq!(e.cached_tenant_count(), 3);
+        assert!(!e.connection_cache.contains_key("b"), "the least recently used goes first");
+        assert!(e.connection_cache.contains_key("a") && e.connection_cache.contains_key("d"));
+    }
+
+    #[tokio::test]
+    async fn a_tenant_with_an_open_transaction_is_never_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 1);
+        let a = Registry::sqlite_ref("a");
+        e.script(&a, "CREATE TABLE t (x INTEGER)").await.unwrap();
+        let tx = e.begin(&a).await.unwrap();
+        tx.execute("INSERT INTO t VALUES (1)", &[]).await.unwrap();
+
+        // Over the cap, but `a` is busy: the cap is exceeded, not enforced on it.
+        touch(&e, "b").await;
+        assert!(e.connection_cache.contains_key("a"));
+        tx.commit().await.unwrap();
+        let rs = e.query(&a, "SELECT count(*) FROM t", &[]).await.unwrap();
+        assert!(matches!(rs.rows[0][0], ProxyValue::Integer(1)));
+
+        // Idle again, it goes when the next tenant opens.
+        touch(&e, "a").await;
+        touch(&e, "c").await;
+        assert_eq!(e.cached_tenant_count(), 1);
+        assert!(e.connection_cache.contains_key("c"));
+    }
+
+    #[tokio::test]
+    async fn a_closed_tenant_reopens_with_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 1);
+        let a = Registry::sqlite_ref("a");
+        e.script(&a, "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (7);").await.unwrap();
+        touch(&e, "b").await;
+        assert!(!e.connection_cache.contains_key("a"));
+        let rs = e.query(&a, "SELECT x FROM t", &[]).await.unwrap();
+        assert!(matches!(rs.rows[0][0], ProxyValue::Integer(7)));
     }
 }
