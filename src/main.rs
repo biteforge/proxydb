@@ -155,6 +155,12 @@ async fn readyz(State(state): State<MetricsState>) -> impl IntoResponse {
 async fn metrics_handler(State(state): State<MetricsState>) -> String {
     metrics::gauge!("proxydb_cached_connections").set(state.server.cached_tenant_count() as f64);
     metrics::gauge!("proxydb_open_transactions").set(state.server.open_transaction_count() as f64);
+    let (sqlite_now, sqlite_peak) = state.server.sqlite_memory_bytes();
+    metrics::gauge!("proxydb_sqlite_memory_bytes").set(sqlite_now as f64);
+    metrics::gauge!("proxydb_sqlite_memory_highwater_bytes").set(sqlite_peak as f64);
+    if let Some(rss) = proxydb::process_rss_bytes() {
+        metrics::gauge!("process_resident_memory_bytes").set(rss as f64);
+    }
     state.prometheus_handle.render()
 }
 

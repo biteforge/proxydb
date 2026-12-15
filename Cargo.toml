@@ -85,6 +85,10 @@ path = "src/bin/migrate.rs"
 required-features = ["server"]
 
 [[bin]]
+name = "proxydb-bench"
+path = "sample/bench/bench.rs"
+
+[[bin]]
 name = "proxydb-client-transaction-example"
 path = "sample/client/transaction_example.rs"
 
