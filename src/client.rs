@@ -190,42 +190,154 @@ type Dialer = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output =
 /// instead of failing. What it cannot make safe is a call already in flight
 /// when the channel died: tarpc reports that as `Shutdown` too, and the server
 /// may have run it. [`ProxyClient`] retries those only for reads.
+///
+/// With [`Connection::connect_pool`] it holds several channels (lean-runtime
+/// L5): each call takes the least busy live one, each channel is redialled
+/// on its own, and one going down never fails calls on the others. One
+/// large result then delays only the calls on its own channel.
 #[derive(Clone)]
 pub struct Connection {
+    channels: Arc<Vec<PooledChannel>>,
+}
+
+struct PooledChannel {
     current: tokio::sync::watch::Receiver<Option<DatabaseProxyClient>>,
+    // Calls in flight on this channel, for picking the least busy.
+    busy: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A client on one of the pool's channels, counted as busy until dropped.
+/// Derefs to the [`DatabaseProxyClient`].
+pub struct Leased {
+    client: DatabaseProxyClient,
+    busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl std::ops::Deref for Leased {
+    type Target = DatabaseProxyClient;
+    fn deref(&self) -> &DatabaseProxyClient {
+        &self.client
+    }
+}
+
+impl Drop for Leased {
+    fn drop(&mut self) {
+        if let Some(b) = &self.busy {
+            b.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Connection {
     /// Dials proxydb once, failing as `connect_mtls` does if it is not there:
     /// a service should not boot without its database. Later losses redial.
     pub async fn connect(server_addr: (std::net::IpAddr, u16), config: &TlsConfig) -> anyhow::Result<Self> {
+        Self::connect_pool(server_addr, config, 1).await
+    }
+
+    /// [`Self::connect`] with `channels` channels (at least 1). Worth it on a
+    /// multi-core host; on half a core one more TLS session buys nothing.
+    pub async fn connect_pool(server_addr: (std::net::IpAddr, u16), config: &TlsConfig, channels: usize) -> anyhow::Result<Self> {
         let config = config.clone();
-        Self::with_dialer(Arc::new(move || {
-            let config = config.clone();
-            Box::pin(async move { dial_mtls(server_addr, &config).await })
-        }))
+        Self::with_dialer_pool(
+            Arc::new(move || {
+                let config = config.clone();
+                Box::pin(async move { dial_mtls(server_addr, &config).await })
+            }),
+            channels,
+        )
         .await
     }
 
     /// The same over any way of opening a channel; tests use an in-memory one.
     #[doc(hidden)]
     pub async fn with_dialer(dial: Dialer) -> anyhow::Result<Self> {
-        let (client, dispatch) = dial().await?;
-        let (tx, rx) = tokio::sync::watch::channel(Some(client));
-        tokio::spawn(supervise(dial, dispatch, tx));
-        Ok(Connection { current: rx })
+        Self::with_dialer_pool(dial, 1).await
     }
 
-    /// The live client, waiting for a redial in progress.
+    /// [`Self::with_dialer`] with `channels` channels. Every one must dial at
+    /// boot; afterwards each is redialled on its own.
+    #[doc(hidden)]
+    pub async fn with_dialer_pool(dial: Dialer, channels: usize) -> anyhow::Result<Self> {
+        let mut pool = Vec::with_capacity(channels.max(1));
+        for _ in 0..channels.max(1) {
+            let (client, dispatch) = dial().await?;
+            let (tx, rx) = tokio::sync::watch::channel(Some(client));
+            tokio::spawn(supervise(dial.clone(), dispatch, tx));
+            pool.push(PooledChannel { current: rx, busy: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+        }
+        Ok(Connection { channels: Arc::new(pool) })
+    }
+
+    /// The live client of the least busy channel, waiting for a redial in
+    /// progress when none is live.
     pub async fn client(&self) -> anyhow::Result<DatabaseProxyClient> {
-        let mut rx = self.current.clone();
-        let wait = rx.wait_for(|c| c.is_some());
-        match tokio::time::timeout(REDIAL_WAIT, wait).await {
-            Ok(Ok(c)) => Ok(c.clone().expect("waited for Some")),
-            Ok(Err(_)) => anyhow::bail!("proxydb connection closed"),
+        Ok(self.lease().await?.client.clone())
+    }
+
+    /// Like [`Self::client`], counting the call as busy on its channel until
+    /// the lease is dropped. [`ProxyClient`] calls go through this.
+    pub async fn lease(&self) -> anyhow::Result<Leased> {
+        if let Some(l) = self.try_lease() {
+            return Ok(l);
+        }
+        // Every channel is down: wait for the first to come back.
+        let waits = self.channels.iter().map(|ch| {
+            let mut rx = ch.current.clone();
+            Box::pin(async move { rx.wait_for(|c| c.is_some()).await.is_ok() })
+        });
+        let any = async {
+            let mut waits: Vec<_> = waits.collect();
+            loop {
+                if waits.is_empty() {
+                    return false;
+                }
+                let (ok, i) = poll_first(&mut waits).await;
+                if ok {
+                    return true;
+                }
+                // That channel's supervisor ended: the Connection is closing.
+                drop(waits.swap_remove(i));
+            }
+        };
+        match tokio::time::timeout(REDIAL_WAIT, any).await {
+            Ok(true) => self.try_lease().ok_or_else(|| anyhow::anyhow!("proxydb channel closed again")),
+            Ok(false) => anyhow::bail!("proxydb connection closed"),
             Err(_) => anyhow::bail!("proxydb is unreachable: no connection after {}s", REDIAL_WAIT.as_secs()),
         }
     }
+
+    fn try_lease(&self) -> Option<Leased> {
+        use std::sync::atomic::Ordering;
+        let ch = self
+            .channels
+            .iter()
+            .filter(|ch| ch.current.borrow().is_some())
+            .min_by_key(|ch| ch.busy.load(Ordering::Relaxed))?;
+        let client = ch.current.borrow().clone()?;
+        ch.busy.fetch_add(1, Ordering::Relaxed);
+        Some(Leased { client, busy: Some(ch.busy.clone()) })
+    }
+
+    /// Calls in flight on each channel. For tests.
+    #[doc(hidden)]
+    pub fn busy(&self) -> Vec<usize> {
+        self.channels.iter().map(|ch| ch.busy.load(std::sync::atomic::Ordering::Relaxed)).collect()
+    }
+}
+
+// The first of `futs` to finish: its output and its index. A small
+// select_all, so the client-only build needs no futures crate.
+async fn poll_first<F: std::future::Future + Unpin>(futs: &mut [F]) -> (F::Output, usize) {
+    std::future::poll_fn(|cx| {
+        for (i, f) in futs.iter_mut().enumerate() {
+            if let std::task::Poll::Ready(out) = std::pin::Pin::new(f).poll(cx) {
+                return std::task::Poll::Ready((out, i));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 // Runs the channel; when it ends, takes the client away and dials until a new
@@ -327,10 +439,10 @@ impl ProxyClient {
         }
     }
 
-    async fn inner(&self) -> anyhow::Result<DatabaseProxyClient> {
+    async fn inner(&self) -> anyhow::Result<Leased> {
         match &self.source {
-            Source::Fixed(c) => Ok(c.clone()),
-            Source::Redialing(conn) => conn.client().await,
+            Source::Fixed(c) => Ok(Leased { client: c.clone(), busy: None }),
+            Source::Redialing(conn) => conn.lease().await,
         }
     }
 
@@ -341,7 +453,7 @@ impl ProxyClient {
     /// writes is refused as a read by proxydb's Postgres engine and run as a
     /// write there; on SQLite, works-core sends writes through `execute`.)
     pub async fn query(&self, sql: &str, params: &[ProxyValue]) -> anyhow::Result<ResultSet> {
-        let send = |c: DatabaseProxyClient| {
+        let send = |c: Leased| {
             let (t, sql, params) = (self.tenant_id.clone(), sql.to_string(), params.to_vec());
             async move { c.execute_query(context::current(), t, sql, params).await }
         };
@@ -438,7 +550,7 @@ impl ProxyClient {
             .await?
             .map_err(anyhow::Error::msg)?;
         Ok(Transaction {
-            inner,
+            inner: inner.client.clone(),
             tx_id,
             finished: false,
         })
